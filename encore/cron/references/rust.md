@@ -10,16 +10,20 @@ static CLEANUP: Job = Job::new(
     "/internal/cleanup",
     Schedule::Every("1h"),          // or Schedule::Cron("0 4 * * *") (UTC)
 )
-.title("Delete expired sessions"); // optional
+.title("Delete expired sessions")  // optional
+.run_in_local(true);               // also run on schedule while a local session is open (default false)
 ```
 
-- Name: lowercase letters, digits and dashes. Path: a literal starting with `/`.
+- Name and path are string literals; the schedule is written inline. Path starts with `/`.
 - `Every` must divide 24 hours evenly (`"30m"`, `"6h"`; not `"50m"` or `"7h"`), at most `"24h"`.
 
 Serve the path as a `POST` route, using the job's own path so they stay in step:
 
 ```rust
-async fn cleanup() -> Result<String, StatusCode> {
+use axum::http::HeaderMap;
+
+async fn cleanup(headers: HeaderMap) -> Result<String, StatusCode> {
+    let _run_id = headers.get(encore::cron::IDEMPOTENCY_KEY_HEADER); // same across retries of one run
     let deleted = DB.execute("DELETE FROM sessions WHERE expires_at < now()", &[]).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(format!("deleted {deleted}"))
@@ -28,4 +32,4 @@ async fn cleanup() -> Result<String, StatusCode> {
 let app = Router::new().route(CLEANUP.path(), post(cleanup));
 ```
 
-The service gets the full path, so with an `/api` prefix the job's path is `/api/internal/cleanup`.
+`encore::cron::TRIGGER_HEADER` says `scheduled` or `manual`. `CLEANUP.name()`, `.schedule()` and `.runs_in_local()` read the rest of the declaration.

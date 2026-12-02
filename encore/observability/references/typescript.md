@@ -31,6 +31,7 @@ export const ordersPlaced = new Counter("orders_placed", { unit: "{order}" });
 export const queuedJobs = new UpDownCounter("queued_jobs");
 export const openConnections = new Gauge("open_connections");
 export const uploadSize = new Histogram("upload_size", { unit: "By", buckets: [1024, 65536, 1048576] });
+export const signups = new Counter("signups", { scope: "shared" });   // "service" (default), "shared", "global"
 
 ordersPlaced.increment();          // synchronous
 queuedJobs.add(batch.length);
@@ -42,59 +43,63 @@ export const requests = new CounterGroup<Outcome>("requests_handled");
 requests.with({ method: "GET", status: 200 }).increment();
 ```
 
-Groups: `CounterGroup`, `UpDownCounterGroup`, `GaugeGroup`, `HistogramGroup`. Shared and global variants: `SharedCounter`, `GlobalHistogram`, `SharedCounterGroup`, and so on. Bind by name: `SharedCounterGroup.named<Served>("greetings.served")`. Pass to other code with `metric.ref()`.
+Groups: `CounterGroup`, `UpDownCounterGroup`, `GaugeGroup`, `HistogramGroup`. Bind a shared or global metric declared elsewhere (any language) by name: `CounterGroup.named<Served>("greetings.served")`; it takes the declaration's options. Pass to other code with `metric.ref()`.
 
-OpenTelemetry instruments: `meterProvider().getMeter("payments")` from `@encore.dev/sdk/metrics`.
+OpenTelemetry instruments: `meterProvider().getMeter("payments")` (from `@encore.dev/sdk/metrics` or `@encore.dev/sdk`), exported beside Encore's metrics.
 
-## Tracing: register Encore's OpenTelemetry providers
+## Tracing: `@encore.dev/sdk/tracing`
 
-Encore's API framework (`@encore.dev/api`) records a server span per request and continues the caller's trace by itself. Register the providers for your own spans and for instrumentations (other frameworks, HTTP clients, ORMs).
-
-```typescript
-// otel.ts: import it FIRST in the entry point (import "./otel";)
-import { meterProvider, tracerProvider } from "@encore.dev/sdk";
-import { context, metrics, propagation, trace } from "@opentelemetry/api";
-import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { W3CTraceContextPropagator } from "@opentelemetry/core";
-import { registerInstrumentations } from "@opentelemetry/instrumentation";
-import { ExpressInstrumentation } from "@opentelemetry/instrumentation-express";
-import { HttpInstrumentation } from "@opentelemetry/instrumentation-http";
-
-context.setGlobalContextManager(new AsyncLocalStorageContextManager());
-propagation.setGlobalPropagator(new W3CTraceContextPropagator());
-trace.setGlobalTracerProvider(tracerProvider());
-metrics.setGlobalMeterProvider(meterProvider());
-
-registerInstrumentations({ instrumentations: [new HttpInstrumentation(), new ExpressInstrumentation()] });
-```
-
-```bash
-npm install @opentelemetry/api @opentelemetry/context-async-hooks @opentelemetry/core \
-  @opentelemetry/instrumentation @opentelemetry/instrumentation-http @opentelemetry/instrumentation-express
-```
-
-Swap in the instrumentations for your stack (Fastify, Hono, NestJS, undici, `pg`, Prisma, ...).
-
-**Bun:** instrumentations only patch modules loaded through CommonJS:
+Wrap the HTTP listener once, so each request gets a server span that continues the gateway's trace and carries its Request Context. Context then follows `await`, timers and callbacks, with no OTel context manager.
 
 ```typescript
-import { createRequire } from "node:module";
-const express: typeof import("express") = createRequire(import.meta.url)("express");
+// node:http, Express, Fastify's serverFactory, ...: `tracing/node` traces until the response finishes
+import { createServer } from "node:http";
+import { instrumentHTTP } from "@encore.dev/sdk/tracing/node";
+
+const server = createServer(instrumentHTTP(app));     // app: an Express app or (req, res) handler
 ```
 
-Bun's `fetch` has no instrumentation. Propagate trace context on outgoing calls by hand:
-
 ```typescript
-const headers: Record<string, string> = {};
-propagation.inject(context.active(), headers);
-await fetch(new URL("orders/123", serviceUrl("orders")), { headers });
+// fetch-style handlers (Bun.serve, Hono, Deno-style): `tracing`
+import { instrumentHTTP } from "@encore.dev/sdk/tracing";
+
+Bun.serve({ hostname, port, fetch: instrumentHTTP(app.fetch) });
 ```
 
-Own spans:
+The span is named after the deployed route when one resolves. The fetch variant ends the span when the handler returns its `Response`, not when a streamed body finishes.
+
+Own spans with `span()`, which ends the span when the callback returns or its promise settles, and records a throw or rejection as an error:
 
 ```typescript
-const tracer = trace.getTracer("orders");
-await tracer.startActiveSpan("price order", async (span) => {
-  try { return await priceOrder(order); } finally { span.end(); }
+import { span } from "@encore.dev/sdk/tracing";
+
+const total = await span("price_order", { attributes: { "order.id": order.id } }, async (current) => {
+  const total = await priceOrder(order);
+  current.setAttribute("order.total", total);
+  return total;
 });
 ```
+
+Don't call `end()` inside the callback. Calls to other services through `client("orders")` (`@encore.dev/sdk/services`) carry the trace and Request Context; a plain `fetch` to them carries neither.
+
+## Third-party OpenTelemetry instrumentation
+
+The SDK registers no OTel globals. Pass Encore's providers to the instrumentation, or install them as globals yourself in a module imported first:
+
+```typescript
+// otel.ts: import it FIRST in the entry point (import "./otel.ts";)
+import { meterProvider, tracerProvider } from "@encore.dev/sdk";
+import { context, metrics, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { registerInstrumentations } from "@opentelemetry/instrumentation";
+import { PgInstrumentation } from "@opentelemetry/instrumentation-pg";
+
+context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+trace.setGlobalTracerProvider(tracerProvider());
+metrics.setGlobalMeterProvider(meterProvider());
+registerInstrumentations({ instrumentations: [new PgInstrumentation()] });
+```
+
+`tracerProvider().getTracer("orders")` gives a standard OTel tracer whose spans nest with `span()` and the server span. Skip framework server instrumentation (`@opentelemetry/instrumentation-express`, `-http` server spans) when `instrumentHTTP` already wraps the listener: it records a second server span. `@opentelemetry/api` must resolve to the same major version the SDK depends on (1.x).
+
+**Bun:** OTel instrumentations only patch modules loaded through CommonJS (`createRequire(import.meta.url)("pg")`), and Bun's `fetch` has none. Prefer `span()` and the SDK's clients there.

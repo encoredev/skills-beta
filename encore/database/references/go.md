@@ -1,19 +1,20 @@
 # Postgres in Go
 
-Package: `sdk.encore.dev/storage/postgres`.
+Package: `sdk.encore.dev/v2/storage/postgres`.
 
 ## Declare
 
 ```go
 // users/db.go
-import "sdk.encore.dev/storage/postgres"
+import "sdk.encore.dev/v2/storage/postgres"
 
 var db = postgres.NewDatabase("users", postgres.DatabaseConfig{
 	Migrations: "./migrations", // relative to the package directory, no "../"
+	Tags:       map[string]string{"data": "pii"}, // optional, for policies
 })
 ```
 
-Migrations are `<number>_<description>.up.sql`. Go has no ORM migration source option (`DatabaseConfig` has only `Migrations`).
+Migrations are `<number>_<description>.up.sql`. Go has no ORM migration source option.
 
 Another service's database: `var users = postgres.Named("users")`.
 
@@ -55,7 +56,7 @@ n := res.RowsAffected() // int64
 ## Errors
 
 ```go
-import "sdk.encore.dev/storage/postgres/sqlerr"
+import "sdk.encore.dev/v2/storage/postgres/sqlerr"
 
 if postgres.ErrCode(err) == sqlerr.UniqueViolation { /* 409 */ }
 
@@ -63,9 +64,9 @@ var pgErr *postgres.Error // Code, Severity, DatabaseCode (SQLSTATE), Message, T
 if errors.As(err, &pgErr) { /* ... */ }
 ```
 
-Codes: `UniqueViolation`, `ForeignKeyViolation`, `NotNullViolation`, `CheckViolation`, `ExcludeViolation`, `TransactionFailed`, `DeadlockDetected`, `TooManyConnections`, `Other`.
+Codes: `UniqueViolation`, `ForeignKeyViolation`, `NotNullViolation`, `CheckViolation`, `ExcludeViolation`, `TransactionFailed`, `DeadlockDetected`, `TooManyConnections`, `SerializationFailure`, `ReadOnlyTransaction`, `LockNotAvailable`, `QueryCanceled`, `ConnectionFailure`, `Other`. `*postgres.Error` keeps the server's `Detail` and `Hint` too.
 
-`*postgres.Error` has `SQLState()`, and an unreachable database fails with SQLSTATE `08001`, so an endpoint of Encore's API framework that returns these errors answers with a matching code: `already_exists` for a unique violation, `not_found` for no rows, `unavailable` when the database can't be reached. A canceled query returns the context's error.
+`ErrCode` of an unreachable database is `sqlerr.ConnectionFailure` (it isn't a `*postgres.Error`, but has `SQLState()` `08001`). `*postgres.Error` has `SQLState()` as well, so an endpoint of Encore's API framework that returns these errors answers with a matching code: `already_exists` for a unique violation, `not_found` for no rows, `unavailable` when the database can't be reached. A canceled query returns the context's error.
 
 ## Transactions
 
@@ -85,6 +86,8 @@ return tx.Commit()
 ```
 
 A transaction never ended rolls back once garbage-collected, but don't rely on it.
+
+Options: `db.BeginTx(ctx, postgres.TxOptions{Isolation: postgres.Serializable, ReadOnly: true, Deferrable: true})`. Levels: `DefaultIsolation`, `ReadCommitted`, `RepeatableRead`, `Serializable`. A transaction from a read handle is always read-only. There's no `Acquire` in Go; use a transaction to keep statements on one connection.
 
 Queries outside a transaction may each run on a different pooled connection, and session settings (`SET`, `set_config(..., false)`, `SET ROLE`) are reset before a connection is lent again (not ones a SQL function changes). Scope a setting to a transaction:
 
@@ -112,12 +115,12 @@ n, err := count(ctx, db.Read())
 
 | Handle | Access |
 |---|---|
-| `db.Read()` | Read-only; may use a read replica. Writes fail with SQLSTATE `25006`. |
+| `db.Read()` | Read-only; may use a read replica. Writes fail with `sqlerr.ReadOnlyTransaction` (SQLSTATE `25006`). |
 | `db.ReadPrimary()` | Read-only, always the primary |
 | `db.Write()` | Read and write |
 | `db.Admin()` | Read, write and administration |
 
-Calling query methods on the declaration itself counts as write access. Handles (`postgres.DatabaseRef`) and `*postgres.Tx` both implement `Queryable`, and handles also have `Begin`.
+Calling query methods on the declaration itself counts as write access. Handles (`postgres.DatabaseRef`) and `*postgres.Tx` both implement `Queryable`, and handles also have `Begin` and `BeginTx`.
 
 ## ORMs and other drivers
 

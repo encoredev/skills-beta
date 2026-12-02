@@ -1,18 +1,17 @@
 # Redis in Go
 
-Package: `sdk.encore.dev/storage/redis`. Replaces v1's `cache.NewCluster` and keyspaces.
+Package: `sdk.encore.dev/v2/storage/redis`. Replaces v1's `cache.NewCluster` and keyspaces.
 
 ## Declare
 
 ```go
-import "sdk.encore.dev/storage/redis"
+import "sdk.encore.dev/v2/storage/redis"
 
-var sessions = redis.NewDatabase("sessions", redis.DatabaseConfig{})                              // a cache: may evict
-var ledger = redis.NewDatabase("ledger", redis.DatabaseConfig{Persistent: true})                 // never evicted
-var pageCache = redis.NewDatabase("page-cache", redis.DatabaseConfig{EvictionPolicy: redis.AllKeysLfu}) // default AllKeysLru
+var sessions = redis.NewDatabase("sessions", redis.DatabaseConfig{})              // a cache: LRU keys may be evicted
+var ledger = redis.NewDatabase("ledger", redis.DatabaseConfig{Persistent: true}) // never evicted
 ```
 
-Name: kebab-case literal. Another service's database: `redis.Named("sessions")`. Keys are plain strings; there are no keyspaces.
+Name: lowercase literal (`-` and `_` allowed). `DatabaseConfig` has `Persistent` and `Tags`; `EvictionPolicy` is gone. Another service's database: `redis.Named("sessions")`. Keys are plain strings; there are no keyspaces.
 
 ## Commands
 
@@ -33,7 +32,12 @@ _, err = sessions.Generic.Expire(ctx, "session:"+id, 3600)
 _, err = sessions.Generic.Del(ctx, "session:"+id)
 ```
 
-Groups: `String`, `Hash`, `List`, `Set`, `SortedSet`, `Stream`, `Geo`, `Bitmap`, `Pubsub`, `Generic`.
+Groups: `String`, `Hash`, `List`, `Set`, `SortedSet`, `Stream`, `Geo`, `Bitmap`, `HyperLogLog`, `Pubsub`, `Generic`. `ctx` cancels any call, blocking ones included.
+
+```go
+popped, err := sessions.List.Blpop(ctx, 5*time.Second, "jobs")                        // *redis.Popped, nil on timeout
+freq, err := sessions.Command("OBJECT").Arg("FREQ").Key("hot").Invoke(ctx).Int64()    // any other command
+```
 
 **Call a command in the same expression as its group** (`sessions.String.Get(...)`). Storing a group (`s := sessions.String`) is a parse error.
 

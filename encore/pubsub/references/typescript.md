@@ -27,7 +27,17 @@ An ordered topic binds with `OrderedTopic.named<T>("name")`.
 
 ```typescript
 const messageId = await orderPlaced.publish({ orderId, customerId, total });
-await orderPlaced.publish(event, { source: "checkout" }); // string attributes
+await orderPlaced.publish(event, { region: "eu" }); // string attributes, usable in filters
+
+import { PublishBatchError } from "@encore.dev/sdk/pubsub";
+try {
+  const ids = await orderPlaced.publishBatch([          // at most MaxBatchSize (1000)
+    { data: a, attributes: { region: "eu" } },
+    { data: b },
+  ]);
+} catch (err) {
+  if (err instanceof PublishBatchError) err.results;     // per message: { id } or { error }, input order
+}
 ```
 
 Payloads are JSON. For bytes, declare `Topic<Buffer>` (or `Uint8Array`) and publish a `Buffer`. Always `await` publish.
@@ -48,7 +58,7 @@ export const sendConfirmation = new Subscription(orderPlaced, "send-confirmation
 
 Subscriptions start as soon as they're declared. There's no start call in TypeScript, but the declaring module must be imported by the service's entry point.
 
-The handler gets a `Message<T>`: `data`, `rawData` (Buffer), `id` (stable across redeliveries), `attributes`, `deliveryAttempt` (from 1), `publishTime` (Date), `orderingKey` (or `null`). It is **not** the payload itself; v1 handlers received the payload.
+The handler gets a `Message<T>`: `data` (already decoded), `rawData` (Buffer), `id` (stable across redeliveries), `attributes`, `deliveryAttempt` (from 1), `publishTime` (Date), `orderingKey` (or `null`). It is **not** the payload itself (v1 handlers received the payload), and `data` is not a string: don't `JSON.parse` it.
 
 ### Validate at runtime
 
@@ -62,7 +72,7 @@ new Subscription(orderPlaced, "send-confirmation", {
 });
 ```
 
-Write callbacks as properties (`decode: (data) => ...`). The parser rejects method shorthand (`decode(data) { ... }`).
+Write callbacks as properties (`decode: (data) => ...`). The parser rejects shorthand (`{ handler }`) and method syntax (`decode(data) { ... }`).
 
 Bytes: `encoding: "raw"` makes `data` the raw `Buffer`; a `Topic<Buffer>` subscription must set it. With `encoding: "raw"`, `decode` parses a custom format from the bytes.
 
@@ -71,12 +81,17 @@ Bytes: `encoding: "raw"` makes `data` the raw `Buffer`; a `Topic<Buffer>` subscr
 ```typescript
 new Subscription(orderPlaced, "send-confirmation", {
   handler,
-  retryPolicy: { minBackoff: "10s", maxBackoff: "10m", maxRetries: 20 }, // defaults 10s / 10m / 100
-  ackDeadline: "60s",       // default 30s, min 1s
+  filter: `attrs.region in ["eu", "uk"]`,  // only matching messages are delivered
+  retryPolicy: { minBackoff: "10s", maxBackoff: "10m", maxAttempts: 20 }, // defaults 10s / 10m / 100
+  ackDeadline: "60s",       // default 30s; the lease is extended while the handler runs
   messageRetention: "7d",   // default 7 days
-  maxConcurrency: 20,       // per instance; negative = unlimited; no effect on Encore Cloud
+  maxConcurrency: 20,       // per instance, default 100; no effect on Encore Cloud
+  worker: "mailer",         // consumed by this Worker of the service instead of its main process
+  tags: { data: "pii" },
 });
 ```
+
+`maxAttempts` counts the first delivery and must be a literal from 1 (no retries) to 100. `maxRetries`, `NoRetries` and `InfiniteRetries` are gone.
 
 ## Ordered topics
 
@@ -85,6 +100,7 @@ import { OrderedTopic } from "@encore.dev/sdk/pubsub";
 
 export const accountEvents = new OrderedTopic<AccountEvent>("account-events");
 await accountEvents.publish({ type: "deposit", amount: 100 }, accountId); // key: non-empty string, required
+await accountEvents.publishBatch([{ data: e1, orderingKey: accountId }, { data: e2, orderingKey: accountId }]);
 ```
 
 ## Passing a topic to other code
@@ -100,4 +116,14 @@ await notify(orderPlaced.ref<Publisher<OrderPlaced>>(), event);
 
 For an ordered topic the permission is `OrderedPublisher<T>`.
 
-Inside a handler, `currentRequest()` from `@encore.dev/sdk` returns `{ type: "pubsub-message", service, topic, subscription, messageId, deliveryAttempt, trace }`.
+## Tests
+
+```typescript
+import { deliver, published } from "@encore.dev/sdk/testing";
+
+test("placing an order sends a confirmation", async () => {
+  await placeOrder({ customerId: "c1" });
+  expect(published(orderPlaced)).toHaveLength(1);
+  expect(await deliver(sendConfirmation)).toBe(1); // runs the handler on captured messages
+});
+```

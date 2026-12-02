@@ -3,21 +3,24 @@
 Module: `encore::secrets`.
 
 ```rust
-use encore::secrets::{GlobalSecret, Json, Secret, SharedSecret};
+use encore::secrets::Secret;
 
-static STRIPE_KEY: Secret = Secret::new("StripeKey");               // the declaring service's own
-static SIGNING_KEY: SharedSecret<Vec<u8>> = SharedSecret::new("SigningKey"); // one app-wide value; readers are tracked
-static SENTRY_DSN: GlobalSecret = GlobalSecret::new("SentryDSN");    // one app-wide value; every service, untracked
-static DB_CREDS: Secret<Json<Credentials>> = Secret::new("DbCreds"); // stored as JSON, T: Deserialize
+/// Stripe secret key. Issued in the Stripe dashboard under Developers > API keys; roll it there.
+static STRIPE_KEY: Secret = Secret::new("StripeKey");                  // the declaring service's own
+static SIGNING_KEY: Secret = Secret::new("SigningKey").shared();       // one app-wide value
+static SENTRY_DSN: Secret = Secret::new("SentryDSN")
+    .global()                                                          // app-wide, every service, untracked
+    .description("Sentry DSN. Find it under Project settings > Client keys.");
 
-let key = STRIPE_KEY.value()?;              // Value<String>: derefs to the value
+let key = STRIPE_KEY.value();               // Value<String>: derefs to the value
 let client = stripe::Client::new(&*key);
-let user = &DB_CREDS.value()?.user;
+if SENTRY_DSN.value().is_empty() { /* unset locally: skip Sentry */ }
 ```
 
-- Value types: `String` (default), `Vec<u8>`, `Json<T>`.
-- Values refresh in the background. Call `value()` where you use it instead of caching for the process lifetime.
-- Unlike TypeScript, a secret with no value is an error even locally: `value()` returns `ErrCode::NotFound` ("secret ... is not configured for this service"). Set it before reading.
-- `Value`'s `Debug` prints `Value(<secret>)`, never the value.
+- `String` is the only value type. Each secret is read once per process; a changed value takes effect on restart.
+- Locally (`encore run`, `encore test`), an unset secret is `""`. Deployed, `value()` panics (`secret "X" is not set`), failing only the request or task that reads it.
+- `Value`'s `Debug` prints a redacted form, never the value.
+- A doc comment on the `static` wins over `.description(...)`. `.tag(key, value)` adds a policy tag.
+- v2 beta.7's `SharedSecret`, `GlobalSecret`, `Vec<u8>` and `Json<T>` values are gone; use `.shared()`/`.global()`.
 
-Passing a secret to other code: `&impl encore::secrets::AnySecret` accepts any of the three (for `testing::set_secret`). To use the value, pass the `Value` itself.
+Passing a secret to other code: take `&Secret` (as `encore::testing::set_secret(&STRIPE_KEY, "sk_test")` does), or pass the `Value` itself.

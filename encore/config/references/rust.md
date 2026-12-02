@@ -24,7 +24,7 @@ pub static CHECKOUT: Config<Checkout> = Config::new("checkout");
 
 Derive both `Deserialize` and `ConfigType`. The type is the schema: Encore reads its fields, serde attributes, `#[config(..)]` constraints and doc comments, and checks every value before the service sees it.
 
-Scopes: `Config<T>` (service's own, files beside `encore.service.json`), `SharedConfig<T>` and `GlobalConfig<T>` (files beside `encore.app.json`).
+Scopes: `Config::new("checkout")` is the service's own (files beside `encore.service.json`). `Config::new("flags").shared()` or `.global()` is app-wide (files beside `encore.app.json`). `.tag(key, value)` adds a policy tag. v2 beta.7's `SharedConfig` and `GlobalConfig` are gone.
 
 Constraints (`#[config(..)]` on a field): `min = N`, `max = N`, `min_len = N`, `max_len = N`, `pattern = "regex"`, `min_items = N`, `max_items = N`.
 
@@ -57,7 +57,7 @@ pub struct Payments {
 }
 pub static PAYMENTS: Config<Payments> = Config::new("payments");
 
-let key = PAYMENTS.get().api_key.value()?;
+let key = PAYMENTS.get().api_key.value();
 ```
 
-No config file sets a secret field, and it can't sit inside a list, map or enum. The secret has the config's scope: `Config` reads the service's own secret, `SharedConfig`/`GlobalConfig` an app-wide one. Encore Cloud stores app-wide secrets only, so a secret field that must work deployed belongs in a `SharedConfig` or `GlobalConfig` (declared with `SharedSecret`/`GlobalSecret`).
+No config file sets a secret field, and it can't sit inside a list, map or enum. The secret has the config's scope: a service config reads the service's own secret, a `.shared()`/`.global()` config the app-wide one, declared with the same `.shared()`/`.global()`.

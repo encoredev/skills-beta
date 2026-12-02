@@ -2,109 +2,130 @@
 
 ## Install the SDK
 
-The module is `sdk.encore.dev` (and `api.encore.dev` for Encore's API framework). Go 1.27 is required. A `require` in `go.mod` is optional and its version doesn't matter:
+The module is `sdk.encore.dev/v2` (and `framework.encore.dev/v2` for Encore's API framework), published like any Go module. Require it at the CLI's version:
+
+```bash
+go get sdk.encore.dev/v2@v2.0.0-beta.18   # matches `encore version`
+```
 
 ```
 module orders
 
-go 1.27.0
+go 1.27.4
 
-require sdk.encore.dev v0.1.0
+require sdk.encore.dev/v2 v2.0.0-beta.18
 ```
 
-`encore run`, `test`, `check` and `build` resolve both modules to the copies that ship with the CLI, through a `go.work` they generate outside the app (an app's own `go.work` is carried over), so the SDK always matches the CLI. The modules aren't published: a plain `go build` or `go mod tidy` outside Encore can't fetch them. `encore service new` writes the `go.mod` for you.
+The SDK needs Go 1.27.4 or newer (with `GOTOOLCHAIN=auto` Go downloads it). Encore builds from the app's own `go.mod`, statically; there's no generated `go.work`. `encore service new` writes the `go.mod` for you (the `go-hello-world` template uses only the standard library, no SDK).
 
-## Run strategy
+## Starting the process
 
-Go has a launch convention, so `run` can be left out. These are equivalent:
+Go has a launch convention, so the manifest needs no process keys: Encore builds and runs the main package in the service directory. `"package": "./cmd/server"` picks another main package, for `encore run` and the deploy build alike. A service with `"type": "encore-api"` and no `main` at its root gets a generated one (see `encore-beta-api`). Anything else:
 
 ```json
-"run": { "type": "go" }
-"run": { "type": "go", "package": "." }
+"dev": { "cmd": ["./bin/server"], "before": "make server" },
+"build": { "cmd": ["make", "release"] },
+"start": ["/app/server"]
 ```
 
-`package` is the main package, relative to the service root (e.g. `"./cmd/server"`); `"build": { "type": "go", "package": ... }` sets what release builds compile. Encore runs `go build` as a build step, then the binary. A service with `"type": "encore-api"` and no `main` at its root gets a generated one (see `encore-beta-api`). Anything else:
-
-```json
-"run": { "type": "custom", "cmd": ["./bin/server"], "build": ["make", "server"] }
-```
+`test` defaults to `go test ./...`; `"test": { "packages": ["./internal/..."] }` narrows it.
 
 ## Server
 
-Keep the router (`net/http`, chi, gin, echo). Listen on `ENCORE_LISTEN_ADDR`, call `encore.Start()`, and hand the server's drain to Encore:
+Keep the router (`net/http`, chi, gin, echo). End `main` with `encore.Run`:
 
 ```go
 package main
 
 import (
-	"errors"
-	"log/slog"
 	"net/http"
-	"os"
 
-	encore "sdk.encore.dev"
-	"sdk.encore.dev/shutdown"
+	encore "sdk.encore.dev/v2"
 )
 
 func main() {
-	defer shutdown.Exit() // finishes the shutdown and exits with its code, however main ends
-	encore.Start()        // starts Pub/Sub subscriptions; nothing is delivered until it's called
-
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orders/{id}", getOrder)
 	// ... routes ...
-
-	srv := &http.Server{Addr: os.Getenv("ENCORE_LISTEN_ADDR"), Handler: mux}
-	shutdown.OnShutdown(srv.Shutdown) // Encore closes infrastructure only after this returns
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("serving failed", "err", err)
-	}
+	encore.Run(mux)
 }
 ```
 
-- **`encore.Start()` is required for subscriptions.** Unlike TypeScript, declaring one doesn't start it, and Encore logs a warning when an app with subscriptions never calls it. Databases, buckets and Redis open on first use and need no start.
-- On `SIGTERM`/`SIGINT`, Encore stops fetching Pub/Sub messages, waits for in-flight handlers and `OnShutdown` drains (each gets `shutdown.DrainContext()`), closes infrastructure, flushes telemetry and exits 0 (1 after the deadline). A second signal stops the waiting.
-- Other hooks in `sdk.encore.dev/shutdown`: `Started()` and `Cleanup()` channels, `CurrentPhase()` for readiness checks, `Begin(err)` to start a shutdown yourself, `ForceCleanup()` to stop waiting for drains, `IgnoreSignals()`, `Wait()`, `Finish()`.
+`encore.Run(h)` listens on `ENCORE_LISTEN_ADDR` (outside Encore, `PORT` or 8080) over HTTP/1.1 and h2c, starts Pub/Sub subscriptions, gives each request its trace and Request Context and a server span named after the `ServeMux` pattern it matched, drains in-flight requests on shutdown, and exits: 0 if the shutdown finished in time, else 1. It never returns, so `main`'s deferred calls don't run.
+
+- `encore.Serve(mux)` does the same and returns once the shutdown is complete (nil, or why not), for a `main` with work to do afterwards.
+- `encore.Run(nil)`: a service that only handles Pub/Sub messages.
+- Options: `encore.WithServer(func(*http.Server))` to set timeouts, `encore.WithoutTracing()`.
+- Another router: name the span from its middleware with `tracing.SetRoute(ctx, "/orders/{id}")` (a route template, never the raw path).
+- Serving without `Run`/`Serve`: wrap the handler once with `tracing.Middleware(mux)` (`sdk.encore.dev/v2/tracing`), call `encore.Start()` before serving (**no subscription receives anything until it's called**), and register the drain with `shutdown.OnShutdown(srv.Shutdown)`.
+
+On `SIGTERM`/`SIGINT`, Encore stops fetching Pub/Sub messages, waits for in-flight handlers and `OnShutdown` drains (each gets `shutdown.DrainContext()`), closes infrastructure, flushes telemetry and exits. A second signal stops the waiting. Other hooks in `sdk.encore.dev/v2/shutdown`: `Started()` and `Cleanup()` channels, `CurrentPhase()` for readiness checks, `Begin(err)`, `ForceCleanup()`, `IgnoreSignals()`, `Wait()`, `Finish()`, `Exit()`.
 
 ## Calling other services
 
 ```go
-import "sdk.encore.dev/services"
+import "sdk.encore.dev/v2/services"
 
-var client = &http.Client{Transport: services.Transport(nil)} // forwards Request Context to the app's services
+var users = services.NewClient("users") // string literal, at package scope or called directly
 
-req, err := http.NewRequestWithContext(ctx, "GET", services.BaseURL("orders")+"/orders/123", nil)
-if err != nil {
-	return err
-}
-resp, err := client.Do(req)
+resp, err := users.Get(ctx, "/users/123") // also Post, Put, Patch, Delete, Do
 ```
 
-- `BaseURL` has no trailing slash; append a path starting with `/`. The name must be a string literal and the call must be direct: it's how Encore records the dependency.
-- Make the request with the incoming request's context, or its trace and Request Context are lost.
-- With tracing, wrap the traced transport: `services.Transport(otelhttp.NewTransport(http.DefaultTransport))`.
+- Pass the incoming request's context, or the trace and Request Context are lost. For a goroutine that outlives the request, pass `context.WithoutCancel(ctx)`.
+- `services.BaseURL("users")` gives the URL alone (no trailing slash). With your own `http.Client`, set `Transport: services.Transport(nil)` (wrap another `RoundTripper` by passing it).
 
-Generated client, when the target declares an `openapi`, `graphql` or `grpc` API and the caller lists it in `"dependencies": ["orders"]`. `encore run` writes it to `encore_gen/clients/orders/orders.go` (or run `encore gen clients`), importable from the caller's module:
+Generated clients, for a target with an `openapi`, `graphql` or `grpc` spec, or an `encore-api` service (its client is named `api`), listed in the caller's `"clients": ["users"]`: one package per API at `<service dir>/encore_gen/clients/<service><api>`, imported by module path:
 
 ```go
-import "api/encore_gen/clients/orders" // <your module>/encore_gen/clients/<service>
+import "orders/encore_gen/clients/usersopenapi"
 
-oc := orders.New(services.BaseURL("orders"), orders.WithHTTPClient(client))
-order, err := oc.GetOrder(ctx, "123") // method per operationId; non-2xx returns *orders.APIError
+user, err := usersopenapi.GetUser(ctx, &usersopenapi.GetUserInput{ID: 1}, services.WithTimeout(time.Second))
+if services.Code(err) == services.NotFound { /* ... */ }
+user, err = services.UnlessNotFound(usersopenapi.GetUser(ctx, in)) // nil, nil when not found
+slow := &usersopenapi.Client{Timeout: 2 * time.Second}              // shared settings; BaseURL for mocks
 ```
 
-Options: `WithHTTPClient(c)`, `WithHeader(key, value)` for every request. Don't edit `encore_gen/`.
+Failed calls return `*services.CallError`. Don't edit `encore_gen/`.
+
+## Gateway Middleware
+
+A service with `"gateway": {}` serves only its Middleware, from `sdk.encore.dev/v2/gateway`:
+
+```go
+func main() {
+	authenticate := &gateway.Middleware{
+		Name:  "authenticate",
+		Match: gateway.Not(gateway.PathPrefix("/webhooks")), // optional
+		OnRequest: func(ctx context.Context, req *gateway.Request) error {
+			user, err := verify(req.Header("Authorization"))
+			if err != nil {
+				return gateway.Reject(gateway.Unauthenticated, "invalid token")
+			}
+			return gateway.Set(req, auth.CurrentUser, user) // a reqctx field
+		},
+	}
+	if err := gateway.Serve(authenticate); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Also `OnResponse`, `OnComplete`, `Timeout`, `gateway.Respond(...)`. Middleware only see public requests routed by that gateway.
 
 ## Metadata
 
 ```go
-import "sdk.encore.dev/env"
+import (
+	"sdk.encore.dev/v2/env"
+	"sdk.encore.dev/v2/gateways"
+)
 
 meta := env.Meta()
-meta.Environment.Type  // env.EnvProduction, EnvDevelopment, EnvEphemeral, EnvTest
+meta.Environment.Type  // env.EnvProduction, EnvDevelopment, EnvEphemeral, EnvLocal, EnvTest
 meta.Environment.Cloud // env.CloudAWS, CloudGCP, CloudAzure, EncoreCloud, CloudLocal
-meta.Gateways["api"]   // *env.Gateway with APIBaseURL (a url.URL)
+gateways.URL("api")    // the gateway's base URL, no trailing slash
 ```
 
-`Gateways` is filled under `encore run` and when deployed, and empty under `encore test` and `encore exec`. Locally, `encore run` reports `EnvDevelopment` with `CloudLocal`; `encore test` reports `EnvTest`.
+`meta.Gateways["api"]` has `Name`, `URL` (a `url.URL`) and `Origins`.
 
-Request Context: typed values the gateway (or a caller) attaches to a request, read with `field.Get(r.Context())`. Declare with `reqctx.NewField[T]("user", reqctx.FieldConfig{})` from `sdk.encore.dev/reqctx`; bind one declared elsewhere with `reqctx.Named[T]("user")`. A server receives them once `tracing.Propagator()` is installed (see the observability skill) or its handler is wrapped with `reqctx.Handler`.
+Request Context: typed values the gateway (or a caller) attaches to a request. Declare with `reqctx.NewField[T]("user", reqctx.FieldConfig{})` from `sdk.encore.dev/v2/reqctx`, read with `field.Get(ctx)`, set for outgoing calls with `field.With(ctx, v)`; bind one declared elsewhere with `reqctx.Named[T]("user")`. `encore.Run`/`Serve` and `tracing.Middleware` extract it from requests; clients can't set it.

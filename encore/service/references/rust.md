@@ -6,7 +6,7 @@ The Cargo package is `encore-dev`; the crate is `encore`. Pin it to the CLI's ve
 
 ```toml
 [dependencies]
-encore-dev = "=2.0.0-beta.7"   # `encore version` reports the CLI's
+encore-dev = "=2.0.0-beta.18"   # `encore version` reports the CLI's
 log = { version = "0.4", features = ["kv"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = "0.8"
@@ -14,32 +14,28 @@ axum = "0.8"
 
 `encore service new <name> --template rust-axum` writes this for you (`rust-hello-world` uses only the standard library, no SDK). The SDK needs a recent stable Rust: 1.89 fails to compile it, 1.99 works.
 
-## Run strategy
+**The `rust-axum` template doesn't compile against the current crate**: it calls the removed `encore::log::init()` and uses `?` on `postgres::Error` where `encore::Error` is expected. Fix both as below.
 
-`{"type":"rust"}` is the default for `"lang": "rust"`, so the manifest can leave `run` out:
+## Starting the process
 
-```json
-{ "name": "api", "lang": "rust", "run": { "type": "rust" },
-  "api": [{ "type": "http", "prefix": "/api", "name": "api", "expose": true }] }
-```
-
-It runs `cargo build`, then `cargo run`, with `--features=encore-dev/local` (the local infrastructure providers). The feature goes through the name the crate depends on the SDK by (`encore = { package = "encore-dev", ... }` gets `encore/local`); with no direct `encore-dev` dependency, none is passed. A custom command must pass that feature itself:
+The manifest needs no process keys: Encore runs `cargo build`, then `cargo run`, with `--features=encore-dev/local` (the local infrastructure providers, also on by default). The feature goes through the name the crate depends on the SDK by (`encore = { package = "encore-dev", ... }` gets `encore/local`). `"bin": "api"` picks a `[[bin]]` target for `encore run` and the release build. A custom command:
 
 ```json
-"run": { "type": "custom", "cmd": ["cargo", "run", "--bin", "api", "--features", "encore-dev/local"] }
+"dev": { "cmd": ["cargo", "run", "--bin", "api", "--features", "encore-dev/local"] }
 ```
 
-Without `"expose": true` the gateway answers 404 for the service's routes.
+Release builds run `cargo build --release`; `build.cmd` plus a top-level `start` replace that.
 
 ## Server
 
-Keep the framework. Initialize the SDK, listen on `ENCORE_LISTEN_ADDR` and drain on shutdown:
+Keep the framework. Initialize the SDK, install the logger, listen on `ENCORE_LISTEN_ADDR` and drain on shutdown:
 
 ```rust
 #[tokio::main]
 async fn main() {
     encore::initialize(); // fails fast on bad runtime config; starts registered subscriptions
-    encore::log::init();  // `log` records in Encore's format
+    encore::log::set_logger(encore::telemetry::log::logger()).expect("logger"); // `encore::log` is the `log` crate
+    encore::log::set_max_level(encore::log::LevelFilter::Info);
 
     let app = axum::Router::new().route("/api/hello", axum::routing::get(|| async { "hi" }));
 
@@ -53,7 +49,7 @@ async fn main() {
 }
 ```
 
-The service gets the full path, its prefix included (`/api/hello`, not `/hello`).
+The service gets the full path, its prefix included (`/api/hello`, not `/hello`). With `tracing` instead of `log`, compose `encore::telemetry::tracing::layer()` into your subscriber (see `encore-beta-observability`).
 
 On `SIGTERM`/`SIGINT`, Encore stops taking Pub/Sub messages, waits for handlers, flushes telemetry and exits (0 within the deadline, 1 after it). Awaiting `shutdown::signal()` defers that until `drained()` is called. A process that serves no HTTP calls `encore::run_blocking()` instead.
 
@@ -65,53 +61,50 @@ Resources are module-level `static`s with literal names, in any file of the crat
 
 ## Errors
 
-SDK calls return `Result<_, encore::Error>`: `err.code` is an `encore::ErrCode` (`NotFound`, `InvalidArgument`, `AlreadyExists`, `FailedPrecondition`, `Unavailable`, ...) and `err.message` a string. There is no built-in HTTP mapping; translate in your handlers:
+SDK calls that return `encore::Error` carry `err.code` (an `encore::ErrCode`: `NotFound`, `InvalidArgument`, `AlreadyExists`, `Unavailable`, ...) and `err.message`. Postgres (`postgres::Error`), ClickHouse and object storage errors are their own types and don't convert into `encore::Error`, so `?` needs a `map_err` (or a `From` impl on your error type). There is no built-in HTTP mapping; translate in your handlers:
 
 ```rust
-match AVATARS.download(&key).await {
-    Ok(bytes) => Ok(bytes),
-    Err(e) if e.code == encore::ErrCode::NotFound => Err(StatusCode::NOT_FOUND),
-    Err(e) => { log::error!(error:% = e; "download failed"); Err(StatusCode::INTERNAL_SERVER_ERROR) }
-}
+let obj = match AVATARS.download(&key).await {
+    Ok(obj) => obj,
+    Err(encore::objects::Error::NotFound) => return Err(StatusCode::NOT_FOUND),
+    Err(e) => { log::error!(error:% = e; "download failed"); return Err(StatusCode::INTERNAL_SERVER_ERROR) }
+};
+
+let row = DB
+    .query_opt("SELECT name FROM users WHERE id = $1", &[&id])
+    .await
+    .map_err(|e| encore::Error::internal(e.to_string()))?; // postgres::Error into encore::Error
 ```
 
 ## Calling other services
 
 ```rust
-let base = encore::services::base_url("orders"); // no trailing slash
-let order = reqwest::get(format!("{base}/orders/123")).await?.error_for_status()?;
+use encore::services;
+
+static ORDERS: services::Client = services::client("orders"); // string literal, `const`
+
+let resp = ORDERS.get("/orders/123").send().await?.error_for_status()?; // reqwest
 ```
 
-- The name must be a string literal, and the call must be in a service: the parser records the dependency from it.
-- Append the full path the target serves, its prefix included.
-- Panics if no service has that name.
+- Also `post`, `put`, `patch`, `delete`, `head`, `request(method, path)`, `.header(k, v)`. Append the full path the target serves, its prefix included.
+- `services::base_url("orders")` gives the URL alone (no trailing slash), without propagation. For Tower clients (hyper, tonic) use `services::PropagateLayer`.
+- Spawned tasks don't inherit the trace or Request Context: wrap them with `fut.with_current_context()` (`encore::opentelemetry::trace::FutureExt`).
 
-Generated client, when the target declares an `openapi`, `graphql` or `grpc` API and the caller lists it in `"dependencies": ["orders"]`. `encore run` writes it to `src/encore_gen/clients/orders.rs` (or run `encore gen clients`); declare `mod encore_gen;` in the crate root:
+Generated clients, for a target with an `openapi`, `graphql` or `grpc` spec, or an `encore-api` service (its client is named `api`), listed in `"clients": ["catalog"]`. Declare `mod encore_gen;` at the crate root:
 
 ```rust
 mod encore_gen;
-use encore_gen::clients::orders::Client;
+use encore_gen::clients::catalog;
 
-let orders = Client::new(encore::services::base_url("orders"));
-let order = orders.get_order("123").await?; // method per operationId, snake_case
+let product = catalog::openapi::get_product("xyz").await?;        // CallError converts into encore::Error
+let users = catalog::openapi::list_users().limit(10).await?;      // optional parameters on the builder
 ```
 
-```rust
-use encore_gen::clients::orders::Error;
+The client needs `reqwest`, `serde` and `serde_json` in `Cargo.toml`; gRPC clients use tonic. `src/encore_gen/` carries its own `.gitignore`. Don't edit it.
 
-let orders = Client::new(encore::services::base_url("orders"))
-    .with_header("authorization", token)        // sent on every request
-    .with_http_client(reqwest::Client::new());  // replace the default client
-match orders.get_order("123").await {
-    Err(Error::Status { status: 404, .. }) => { /* not found */ }
-    Err(e) => { /* other statuses, Error::Transport, Error::Decode */ }
-    Ok(order) => { /* a struct generated from the spec's schemas */ }
-}
-```
+## Gateway Middleware
 
-- **Dependencies:** the client uses `reqwest`, `serde` and `serde_json`; add them to `Cargo.toml`.
-- **Generated files:** `src/encore_gen/` carries its own `.gitignore`. Don't edit it.
-- **gRPC:** clients use tonic.
+A service with `"gateway": {}` can serve Middleware from `encore::gateway` (the SDK's `gateway` feature), setting Request Context fields from `encore::reqctx`. See the crate docs for `gateway::serve`.
 
 ## Metadata
 
@@ -121,7 +114,8 @@ use encore::env::{CloudProvider, EnvironmentType};
 let meta = encore::app_meta();
 matches!(meta.environment.r#type, EnvironmentType::Production); // Production | Development | Ephemeral | Test
 matches!(meta.environment.cloud, CloudProvider::Local);          // AWS | GCP | Azure | Encore | Local
-meta.gateway("api").map(|gw| gw.base_url.as_str());              // None under `encore test`/`exec`
+encore::gateways::url("api");                                    // the gateway's base URL
+meta.gateway("api").map(|gw| gw.url.as_str());                   // None if it has no URL here
 ```
 
 The enums don't implement `PartialEq`, so compare with `matches!`, not `==`.

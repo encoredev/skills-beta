@@ -1,6 +1,6 @@
 # Config in Python
 
-Import: `from encore.config import Config, SharedConfig, GlobalConfig`.
+Import: `from encore.config import Config`.
 
 ## Declare
 
@@ -19,7 +19,10 @@ class Checkout:
     payment_timeout: timedelta = timedelta(seconds=90)   # "2m" in files
 
 checkout = Config[Checkout]("checkout")                  # type argument required
+flags = Config[Flags]("flags", scope="shared")           # or scope="global"; files beside encore.app.json
 ```
+
+`scope` and `tags` must be literals. v2 beta.7's `SharedConfig` and `GlobalConfig` are gone.
 
 Supported types: a dataclass, `TypedDict` or `Enum`, built from `str`, `int`, `float`, `bool`, `Literal`, `Optional`, `Enum`, `list[...]`, `dict[str, ...]`, nested dataclasses/TypedDicts, `Any`, `timedelta`, and `Secret` fields. Fields with defaults, or `Optional`, may be left out of the files. A union of dataclasses needs a `Literal` tag field.
 
@@ -60,4 +63,4 @@ payments = Config[Payments]("payments")
 payments.value.api_key.value
 ```
 
-The field is always written `Secret[...]`; the config's scope picks the secret's. A `Config` reads the service's own secret, a `SharedConfig` a shared one, a `GlobalConfig` a global one, and the app must declare that secret (`Secret`, `SharedSecret` or `GlobalSecret`) or the parse fails. Secret fields can't be set in files, take no constraints, and can't be `Optional` or inside lists, dicts or unions.
+The field is always written `Secret[str]`; the config's scope picks the secret's. A service config reads the service's own secret, a shared or global config the app-wide one, and the app must declare that secret with the same scope (`Secret[str]("StripeKey", scope="shared")`) or the parse fails. Secret fields can't be set in files, take no constraints, and can't be `Optional` or inside lists, dicts or unions.

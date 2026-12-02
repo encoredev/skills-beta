@@ -1,12 +1,12 @@
 # Config in Go
 
-Package: `sdk.encore.dev/config`.
+Package: `sdk.encore.dev/v2/config`.
 
 ## Declare
 
 ```go
 // shop/config.go
-import "sdk.encore.dev/config"
+import "sdk.encore.dev/v2/config"
 
 type Checkout struct {
 	// Most items one order may hold.
@@ -28,7 +28,7 @@ payment_timeout = "30s"
 
 Declare it as a package-level variable with a literal name. Every field is required unless optional. A key is the field's `json` name (or its Go name), matched exactly, case included.
 
-Scopes: `config.New[T]()` (service's own, files beside `encore.service.json`), `config.NewShared[T]()` and `config.NewGlobal[T]()` (files beside `encore.app.json`).
+Scopes: `config.New[T]("checkout")` is the service's own (files beside `encore.service.json`). `config.New[Flags]("flags", config.Options{Scope: config.Shared})` or `config.Global` is app-wide (files beside `encore.app.json`). Pass at most one literal `config.Options` (it also takes `Tags`). v2 beta.7's `NewShared` and `NewGlobal` are gone.
 
 Constraints in the `config` tag: `min=`, `max=`, `min_len=`, `max_len=`, `min_items=`, `max_items=`, `pattern=` (must come last).
 
@@ -57,7 +57,11 @@ type Payments struct {
 
 var payments = config.New[Payments]("payments")
 
-key := payments.Get().APIKey.StringValue() // or .Value()
+key := payments.Get().APIKey.Value()
 ```
 
-The secret is of the config's scope and never set from the config files.
+The secret is of the config's scope (declare it with the same `secrets.Config{Scope: ...}`) and never set from the config files.
+
+## Tests
+
+`encoretest.SetConfig(t, checkout, value)` (package `sdk.encore.dev/v2/encoretest`) overrides the value for the rest of the test and validates it; see `encore-beta-testing`.
