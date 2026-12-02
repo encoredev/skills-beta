@@ -16,6 +16,7 @@ ORM-generated migrations:
 ```typescript
 const db = new Database("users", {
   migrations: { path: "./drizzle", source: "drizzle" }, // "drizzle", "drizzle/v1" or "prisma"
+  tags: { data: "pii" },                                // optional, for policies
 });
 ```
 
@@ -36,7 +37,9 @@ for await (const row of db.query<User>`SELECT * FROM users`) {                  
 const { rowsAffected } = await db.exec`DELETE FROM users WHERE id = ${id}`;     // rowsAffected is a bigint
 ```
 
+- `queryRow` throws `TooManyRowsError` when more than one row matches.
 - The type argument describes rows; it does not convert or validate them.
+- Types: integers and floats are `number` (`int8` beyond ±2^53 is `bigint`), `numeric` is a `Decimal` (from `@encore.dev/sdk/types`; `String(d)` for its text), `timestamp`/`timestamptz` a `Date`, `interval` an ISO 8601 string (`P1DT2H`; pass a string or an `Interval`), `json`/`jsonb` the parsed value. Types without a decoder (`money`, ranges, extension types such as PostGIS `geometry`) come back as Postgres text.
 - `BYTEA` arrives as an `ArrayBuffer`. Wrap with `Buffer.from(value)` before calling `Buffer` methods.
 - `exec` discards `RETURNING` rows. Use `queryRow` to read them.
 
@@ -61,6 +64,8 @@ await tx.commit(); // required: leaving scope ROLLS BACK an uncommitted transact
 
 Without `await using`, call `commit()` or `rollback()` on every path.
 
+Options: `db.begin({ isolation: "serializable", readOnly: true, deferrable: true })`. Isolation is `"read_committed"` (default), `"repeatable_read"` or `"serializable"`; `readOnly: false` on a read handle throws `TypeError`.
+
 Several statements on one connection:
 
 ```typescript
@@ -79,6 +84,23 @@ await tx.exec`SELECT set_config('app.tenant_id', ${tenantId}, true)`; // or SET 
 await tx.commit();
 ```
 
+## Errors
+
+```typescript
+import { DatabaseError, ErrorCode } from "@encore.dev/sdk/storage/postgres";
+
+try {
+  await db.exec`INSERT INTO users (email) VALUES (${email})`;
+} catch (err) {
+  if (err instanceof DatabaseError && err.code === ErrorCode.UniqueViolation) {
+    return reply.code(409).send({ error: "email taken" });
+  }
+  throw err;
+}
+```
+
+`DatabaseError` has `code` (`ErrorCode.UniqueViolation`, `ForeignKeyViolation`, `SerializationFailure`, `ReadOnlyTransaction`, `ConnectionFailure`, ...), `sqlState`, `severity`, and when sent `detail`, `hint`, `schemaName`, `tableName`, `columnName`, `dataTypeName`, `constraintName`. An unreachable database is `code: "connection_failure"`, `sqlState: "08001"`.
+
 ## Passing the database to other code
 
 ```typescript
@@ -93,7 +115,7 @@ await findUser(db.read(), 1);
 
 | Handle | Access |
 |---|---|
-| `db.read()` | Read-only; uses a read replica when the environment has one. Writes fail with SQLSTATE `25006`. |
+| `db.read()` | Read-only; uses a read replica when the environment has one. Writes fail with `ErrorCode.ReadOnlyTransaction` (SQLSTATE `25006`). |
 | `db.read({ primary: true })` | Read-only, always the primary |
 | `db.write()` | Read and write |
 | `db.admin()` | Read, write and administration |

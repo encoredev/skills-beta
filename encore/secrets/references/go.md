@@ -1,23 +1,26 @@
 # Secrets in Go
 
-Package: `sdk.encore.dev/secrets`.
+Package: `sdk.encore.dev/v2/secrets`.
 
 ```go
-import "sdk.encore.dev/secrets"
+import "sdk.encore.dev/v2/secrets"
 
-var stripeKey = secrets.New[string]("StripeKey")          // the declaring service's own
-var signingKey = secrets.NewShared[string]("SigningKey")  // one app-wide value; readers are tracked
-var sentryDSN = secrets.NewGlobal[string]("SentryDSN")    // one app-wide value; every service, untracked
+// Stripe secret key. Issued in the Stripe dashboard under Developers > API keys; roll it there.
+var stripeKey = secrets.New[string]("StripeKey") // the declaring service's own
 
-key, err := stripeKey.Value()  // fails if unset
-dsn := sentryDSN.StringValue() // the stored string, "" if unset
+var signingKey = secrets.New[string]("SigningKey", secrets.Config{Scope: secrets.Shared}) // one app-wide value
+var sentryDSN = secrets.New[string]("SentryDSN", secrets.Config{
+	Scope:       secrets.Global, // app-wide, every service, untracked
+	Description: "Sentry DSN. Find it under Project settings > Client keys.",
+})
+
+key := stripeKey.Value() // string
+if sentryDSN.Value() == "" { /* unset locally: skip Sentry */ }
 ```
 
-- The type argument decodes the value: `string` and `[]byte` as stored, anything else from JSON (`secrets.New[Credentials]("DBCreds")`).
-- Values can change while the app runs. Read where you use it instead of caching for the process lifetime.
-- An unset secret makes `Value()` return an error, locally and deployed, and `StringValue()` return `""`. Unlike TypeScript there's no silent empty value from `Value()`. The error never contains the value.
-- `stripeKey.String()` returns `Secret(StripeKey: *********)`, never the value.
-
-A secret can only be used by calling its methods. Passing it to a function (even one taking `*secrets.Secret[string]`), assigning it, or handing it to `fmt.Sprint` is a parse error, and there's no reference type. Read the value and pass that.
-
-v1's `var secrets struct { StripeKey string }` is gone; declare each secret with `secrets.New`.
+- Declare at package scope with a literal name and at most one literal `secrets.Config`. A doc comment wins over `Description`.
+- `string` is the only value type. The value is loaded on first `Value()` and fixed for the process; a changed value takes effect on restart.
+- Locally (`encore run`, `encore test`), an unset secret returns `""`. Deployed, `Value()` panics with the secret's name (never its value), failing only the request that reads it.
+- `stripeKey.String()` returns a redacted form, never the value.
+- A function can take `*secrets.Secret[string]` to require a secret handle.
+- v2 beta.7's `NewShared`, `NewGlobal`, `StringValue` and JSON-decoded types are gone. v1's `var secrets struct { StripeKey string }` is gone too; declare each secret with `secrets.New`.

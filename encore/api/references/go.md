@@ -1,10 +1,17 @@
 # Encore's API framework in Go
 
-Module: `api.encore.dev`, errors in `api.encore.dev/errs`. It ships with the CLI next to `sdk.encore.dev` and resolves through the same generated `go.work`, so there's nothing to download; a `require api.encore.dev v0.0.0` in `go.mod` is optional. Bodies are `encoding/json/v2`, so the service needs Go 1.27.
+Module: `framework.encore.dev/v2` (package `framework.encore.dev/v2/api`, errors in `framework.encore.dev/v2/errs`), published beside `sdk.encore.dev/v2`. Require both at the CLI's version:
+
+```bash
+go get framework.encore.dev/v2/api@v2.0.0-beta.18   # the api package, not just the module
+go get sdk.encore.dev/v2@v2.0.0-beta.18             # if the service uses the Infra SDK
+```
+
+**`go get` the `api` package even when Encore generates `main`:** the generated `main` imports it, but your code doesn't, so `go mod tidy` leaves its dependencies out of `go.sum` and the build fails with `missing go.sum entry ... (imported by framework.encore.dev/v2/api)`. Bodies are `encoding/json/v2`, so the service needs Go 1.27.4 or newer.
 
 ## The program
 
-Either let Encore generate `main`, or write it. **Generated:** a service whose root package isn't `main` (and whose `build`/`run` use the default package `.`) gets a `main` at build time, never written into the app. It makes each endpoint type with the package's `initService` if it declares one returning that type, else `new(T)`, binds them, calls `encore.Start()` and serves:
+Either let Encore generate `main`, or write it. **Generated:** a service whose root package isn't `main` (and that sets no `package` or `dev`) gets a `main` at build time, never written into the app. It makes each endpoint type with the package's `initService` if it declares one returning that type, else `new(T)`, binds them, starts Pub/Sub subscriptions and serves:
 
 ```go
 // orders/orders.go: package orders, no main
@@ -21,8 +28,8 @@ package main
 import (
 	"log"
 
-	"api.encore.dev"
-	encore "sdk.encore.dev"
+	"framework.encore.dev/v2/api"
+	encore "sdk.encore.dev/v2"
 )
 
 func main() {
@@ -34,18 +41,17 @@ func main() {
 }
 ```
 
-- `ListenAndServe` listens on `ENCORE_LISTEN_ADDR`, takes part in Encore's graceful shutdown and exits the process when it's done. `*api.Server` is an `http.Handler`, so it can also be mounted in another mux.
+- `ListenAndServe` listens on `ENCORE_LISTEN_ADDR`, takes part in Encore's graceful shutdown and exits the process when it's done. `*api.Server` is an `http.Handler`, so it can also be mounted in another mux. It records its own server span per request: don't wrap it in `otelhttp` or `tracing.Middleware`.
 - `api.Handle` panics on a value whose type has no endpoints, an endpoint bound twice, a bad signature, or a call after serving began. An endpoint no value serves answers 501 and is warned about at startup. Outside Encore (plain `go run`) `Handle` always panics: run with `encore run`.
-- The generated `main` imports only the packages that declare endpoints. A subscription in a package none of them imports never starts (the runtime warns). It also can't serve endpoint types in a `main` package other than the root.
+- The generated `main` imports only the packages that declare endpoints. A subscription in a package none of them imports never starts (the runtime warns).
 
 ## Endpoints
 
 ```go
 import (
 	"context"
-	"net/http"
 
-	"api.encore.dev/errs"
+	"framework.encore.dev/v2/errs"
 )
 
 type GetParams struct {
@@ -61,7 +67,7 @@ type UserResponse struct {
 
 // Get returns a user.
 //
-//encore:api expose method=GET path=/users/{id}
+//encore:api expose=api method=GET path=/users/{id}
 func (s *Service) Get(ctx context.Context, p *GetParams) (*UserResponse, error) {
 	u, ok := s.find(p.ID)
 	if !ok {
@@ -75,23 +81,24 @@ type CreateResponse struct {
 	Status int `encore:"httpstatus"` // 0 means 200
 }
 
-//encore:api expose method=POST path=/users bodylimit=1KiB
+//encore:api expose=api method=POST path=/users bodylimit=1KiB
 func (s *Service) Create(ctx context.Context, p *CreateParams) (*CreateResponse, error) { /* ... */ }
 
-// Private: other services can call it, the gateway can't.
+// Private: other services can call it, no gateway routes it.
 //
 //encore:api
 func (s *Service) Ping(ctx context.Context) error { return nil }
 ```
 
-- An endpoint is an **exported method of a named, non-generic type**, anywhere in the service's directory. Signatures: `func(ctx) error`, `func(ctx, *Req) error`, `func(ctx) (*Resp, error)`, `func(ctx, *Req) (*Resp, error)`, with `Req`/`Resp` structs. A plain function is rejected (ENC0045).
-- Directive words: `expose` (default gateway) or `expose=api,admin`; `raw`; `sensitive` (traces keep only method, route, status, timing); `method=GET,POST` (`*` for all); `path=/users/{id}` (`:id` also works; last segment may be `*rest`); `name=get_user`; `bodylimit=4MiB` (`KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, or `none`); `tag:name`.
+- An endpoint is an **exported method of a named, non-generic type**, anywhere in the service's directory. Signatures: `func(ctx) error`, `func(ctx, *Req) error`, `func(ctx) (*Resp, error)`, `func(ctx, *Req) (*Resp, error)`, with `Req`/`Resp` structs, or a stream (below). A plain function is rejected (ENC0045).
+- Directive words: `expose=api` or `expose=api,admin` (gateway names; a bare `expose` fails with ENC0028, since there's no default gateway); `raw`; `sensitive` (traces keep only method, route, status, timing); `method=GET,POST` (`*` for all); `path=/users/{id}` (`:id` also works; last segment may be `*rest`); `name=get_user`; `bodylimit=4MiB` (`KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, or `none`); `tag:name`. Rules in the manifest's `api.expose` can route endpoints too.
 - Defaults: name is the method's, path `/<service>.<Name>`, methods `POST` with a request, `GET` and `POST` without one, all for `raw`. v1's `public`, `private` and `auth` are rejected; `//encore:service`, `//encore:authhandler` and `//encore:middleware` too.
 - Request fields: `path:"name"` (exactly one per `{name}`), `query:"name"`, `header:"Name"`, `cookie:"name"`, `"-"` drops a field. Untagged fields are query parameters in snake_case (`PageSize` is `page_size`) for GET, HEAD and DELETE, and the JSON body otherwise. Path, query, header and cookie values are strings, bools, numbers, named types of those, or `encoding.TextUnmarshaler`s (`time.Time` as RFC 3339); query and header fields may be slices. An empty value leaves the zero value; one that doesn't parse answers 400.
 - Response fields: `header:"Name"` (not sent when empty), `cookie:"name"` (an `http.Cookie` or `*http.Cookie` keeps its options), `encore:"httpstatus"`. Everything else is the JSON body. A nil response answers `null`; an error-only endpoint answers 200 with no body. `X-Encore-*` headers are Encore's.
 - JSON follows `encoding/json/v2` defaults: names match case-sensitively, nil slices and maps encode as `[]`/`{}`, `[]byte` is base64. What v2 refuses fails at parse time (ENC0045): `time.Duration` fields, the `format` tag option, duplicate JSON names, tags on unexported fields, structs with no exported fields.
 - A body over the limit (2 MiB by default) answers 400 `invalid_argument`.
 - **No request validation:** there are no validation tags. Check in the handler and return `errs.InvalidArgument`.
+- Through the gateway, a route no gateway exposes answers 404.
 
 ## Errors
 
@@ -103,18 +110,67 @@ return nil, errs.WrapCode(err, errs.Unavailable, "billing is down")
 
 - Answers `{"code": "not_found", "message": "...", "details": ...}` with the code's status. `Meta` is never sent to clients.
 - Errors that aren't `*errs.Error` keep a meaningful code: `context.Canceled`/`DeadlineExceeded`, `sql.ErrNoRows` (= `postgres.ErrNoRows`) as `not_found`, and database errors by SQLSTATE (unique violation as `already_exists`). Anything else answers 500 `internal` with no detail, and is logged. A panic is recovered, logged and answered the same way.
+- A `*services.CallError` from a call to another service answers `internal` unless you translate it (`services.Code(err) == services.NotFound`).
 - `errs.HTTPError(w, err)` writes the same JSON from a raw endpoint or middleware.
 
 ## Raw endpoints
 
 ```go
-//encore:api expose raw method=POST path=/webhooks/{provider}
+//encore:api expose=api raw method=POST path=/webhooks/{provider}
 func (s *Service) Webhook(w http.ResponseWriter, r *http.Request) {
 	provider := r.PathValue("provider")
 	// ... read r.Body (no body limit is applied), write w
 	w.WriteHeader(http.StatusAccepted)
 }
 ```
+
+## Streams
+
+An endpoint whose last parameter is a stream exchanges JSON messages with its client over a WebSocket:
+
+```go
+type ChatParams struct {
+	Room string `path:"room"`
+	Name string `query:"name"`
+}
+
+//encore:api expose=api path=/chat/{room}
+func (s *Service) Chat(ctx context.Context, p *ChatParams, stream *api.StreamInOut[Post, Said]) error {
+	for msg, err := range stream.All() { // ends when the client closes; a lost connection yields an error
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(Said{From: p.Name, Text: msg.Text}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+//encore:api expose=api path=/feed
+func (s *Service) Feed(ctx context.Context, stream *api.StreamOut[Said]) error { /* stream.Send(...) */ }
+
+//encore:api path=/sum
+func (s *Service) Sum(ctx context.Context, stream *api.StreamIn[Add]) (*SumResponse, error) {
+	var total int
+	for {
+		msg, err := stream.Recv() // io.EOF once closed
+		if err != nil {
+			return nil, err
+		}
+		if msg.Done { // the client marks its last message: a WebSocket can't be half-closed
+			return &SumResponse{Total: total}, nil
+		}
+		total += msg.N
+	}
+}
+```
+
+- Signatures: `(ctx, [*Handshake,] *api.StreamInOut[In, Out]) error`, `*api.StreamOut[Out]` likewise, `*api.StreamIn[In]` returning `error` or `(*Resp, error)` (the response is the last message). No directive option: the signature makes it a stream.
+- The handshake is decoded like a GET request's struct before the connection is accepted, so a bad one answers 400. A stream is always GET; `method=` and `bodylimit=` can't be set.
+- `Recv`, `All`, `Send` (safe concurrently, and from outside the method while it runs, to broadcast) and `Close`. Sending to a closed stream returns an error wrapping `api.ErrStreamClosed`. `ctx` is canceled when the client disconnects.
+- Returning closes the stream (1000); an error closes it with 1008 (4xx codes) or 1011, reason `<code>: <message>`. On shutdown streams get 1001 and the methods are waited for.
+- Middleware added with `srv.Use` runs before the upgrade.
 
 ## Middleware and auth
 
@@ -128,7 +184,7 @@ type User struct {
 	ID string `json:"id"`
 }
 
-var CurrentUser = reqctx.NewField[User]("user", reqctx.FieldConfig{}) // sdk.encore.dev/reqctx
+var CurrentUser = reqctx.NewField[User]("user", reqctx.FieldConfig{}) // sdk.encore.dev/v2/reqctx
 
 var public = map[string]bool{"POST /login": true}
 
@@ -155,46 +211,41 @@ func Middleware(identify func(ctx context.Context, header string) (User, error))
 user, ok := auth.CurrentUser.Get(ctx)
 ```
 
-Clients can't set Request Context fields (Encore strips them at the edge), so a called service can trust the user it receives. To authenticate once for every service instead, use gateway middleware (`sdk.encore.dev/gateway`) that calls `gateway.Set(req, auth.CurrentUser, user)`.
+Clients can't set Request Context fields (Encore strips them at the edge), so a called service can trust the user it receives. To authenticate once for every service instead, use gateway Middleware (`sdk.encore.dev/v2/gateway`) that calls `gateway.Set(req, auth.CurrentUser, user)` (see `encore-beta-service`'s Go reference).
 
 ## Calling other services
 
-No typed clients are generated for `encore-api` services yet. Call the base URL over HTTP with Encore's transport, which forwards the trace and Request Context:
+List the target in the caller's `encore.service.json` (`"clients": ["users"]`). `encore run` writes a package `usersapi` (the service's name plus `api`) into the caller's `encore_gen/clients/`, imported by module path; `encore gen clients` regenerates it. Calls forward the trace and Request Context and reach private endpoints.
 
 ```go
 import (
-	"encoding/json"
-	"net/http"
-	"strconv"
-
-	"api.encore.dev/errs"
-	"sdk.encore.dev/services"
+	"orders/encore_gen/clients/usersapi"
+	"sdk.encore.dev/v2/services"
 )
 
-var client = &http.Client{Transport: services.Transport(nil)}
-
-func getUser(ctx context.Context, id int64) (*User, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", services.BaseURL("users")+"/users/"+strconv.FormatInt(id, 10), nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		var e struct{ Message string `json:"message"` }
-		_ = json.NewDecoder(resp.Body).Decode(&e)
-		return nil, &errs.Error{Code: errs.HTTPStatusToCode(resp.StatusCode), Message: e.Message}
-	}
-	var u User
-	return &u, json.NewDecoder(resp.Body).Decode(&u)
+u, err := usersapi.Get(ctx, &usersapi.GetInput{ID: 1}) // one function per endpoint: ctx, input, ...services.CallOption
+if services.Code(err) == services.NotFound {
+	// ...
 }
 ```
 
-Private endpoints are reachable this way. `services.BaseURL` needs a string literal, called directly.
+- `<Endpoint>Input` holds path, query and header parameters as fields (optional ones are pointers) and the request in `Body`. Raw endpoints, cookies, and response headers and status are left out of the client.
+- The endpoint's `*errs.Error` arrives as a `*services.CallError` with the same code and message. Returning it from your own endpoint answers `internal` unless you translate it.
+- `services.WithTimeout(d)` per call, or a `usersapi.Client` (a `services.ClientSettings`) for settings on every call.
+- Streams (package `sdk.encore.dev/v2/services/streamclient`) return once connected: `streamInOut` gives a `*streamclient.Stream[Out, In]` (`Send`, `Recv`, `All`, `Close`), `streamOut` a `*Receiver[In]`, `streamIn` a `*Sender[Out]` (`Wait` for how it ended) or a `*Caller[Out, Resp]` (`Response()`). `ctx` ends the stream and a timeout limits connecting only; `Close` a stream you're done with. Failures are `*services.CallError` (`Unavailable` when the connection is lost or the service shuts down).
+
+```go
+chat, err := roomsapi.Chat(ctx, &roomsapi.ChatInput{Room: "lobby"})
+if err != nil {
+	return err
+}
+defer chat.Close()
+_ = chat.Send(roomsapi.Post{Text: "hi"})
+msg, err := chat.Recv()
+```
+
+For a service that isn't listed in `clients`, `services.NewClient("users")` (a string literal, called directly) gives a plain HTTP client with the same propagation.
 
 ## Testing
 
-Call the methods directly under `encore test`: `svc, _ := initService()` (or build the value), then `svc.Get(ctx, &GetParams{ID: 1})`. Request decoding, middleware and the error-to-HTTP mapping don't run on direct calls, so set the caller yourself (`ctx = auth.CurrentUser.With(ctx, auth.User{ID: "u1"})`) and test HTTP behavior with `encore check 'curl /users/1 -f'`. Calls to other services get 501 under `encore test`: mock them. See `encore-beta-testing`.
+Call the methods directly under `encore test`: `svc, _ := initService()` (or build the value), then `svc.Get(ctx, &GetParams{ID: 1})`. Request decoding, middleware and the error-to-HTTP mapping don't run on direct calls, so set the caller yourself (`ctx = auth.CurrentUser.With(ctx, auth.User{ID: "u1"})`) and test HTTP behavior with `encore check 'curl /users/1'`. Calls to other services get 501 under `encore test`: mock them. A stream method is tested with `framework.encore.dev/v2/api/apitest`: `stream, client := apitest.StreamInOut[Post, Said]()`, run the method in a goroutine, and `client.Send`/`client.Recv`/`client.Close` from the test (`StreamIn` and `StreamOut` likewise). See `encore-beta-testing`.

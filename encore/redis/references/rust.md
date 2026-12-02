@@ -5,15 +5,13 @@ Module: `encore::storage::redis`. Commands follow the `redis` crate's names and 
 ## Declare
 
 ```rust
-use encore::storage::redis::{Database, EvictionPolicy};
+use encore::storage::redis::Database;
 
-static SESSIONS: Database = Database::new("sessions");                 // a cache: may evict
-static LEDGER: Database = Database::new("ledger").persistent();        // never evicted
-static PAGE_CACHE: Database =
-    Database::new("page-cache").eviction_policy(EvictionPolicy::AllKeysLfu); // default AllKeysLru
+static SESSIONS: Database = Database::new("sessions");          // a cache: LRU keys may be evicted
+static LEDGER: Database = Database::new("ledger").persistent(); // never evicted
 ```
 
-Name: kebab-case literal. `persistent()` takes no eviction policy. Another service's database: `Database::named("sessions")`.
+Name: lowercase literal (`-` and `_` allowed). Options: `.persistent()`, `.tag(k, v)`; `eviction_policy` is gone. Another service's database: `Database::named("sessions")`.
 
 ## Commands
 
@@ -36,7 +34,11 @@ SESSIONS.generic().expire(format!("session:{id}"), 3600).await?;
 SESSIONS.generic().del(format!("session:{id}")).await?;
 ```
 
-Groups: `string`, `hash`, `list`, `set`, `sorted_set`, `stream`, `geo`, `bitmap`, `pubsub`, `generic`.
+Groups: `string`, `hash`, `list`, `set`, `sorted_set`, `stream`, `geo`, `bitmap`, `hyperloglog`, `pubsub`, `generic`. Blocking pops (`blpop`, `bzpopmin`, `bzmpop_min`/`bzmpop_max`, `xread_block`) get their own connection; dropping the future cancels the wait.
+
+```rust
+let freq: i64 = SESSIONS.command("OBJECT").arg("FREQ").key("hot").invoke().await?; // any other command
+```
 
 **Call a command in the same expression as its group** (`SESSIONS.string().get(..)`). Storing or passing a group is a parse error.
 
@@ -54,7 +56,7 @@ SESSIONS.string().set("user:1", Json(&user)).await?;
 let Json(user): Json<Option<User>> = SESSIONS.string().get("user:1").await?; // missing = None
 ```
 
-Read possibly missing keys as `Option<T>` (a missing key read as plain `String` is an error). Errors are `encore::Error`: `ErrCode::Unavailable` for the server or connection, `ErrCode::Internal` when the reply isn't the type you asked for.
+Read possibly missing keys as `Option<T>` (a missing key read as plain `String` is an error). Errors are `encore::Error`, coded by what failed: `Internal` for a server rejection (`WRONGTYPE`, a script error) or a reply that isn't the type you asked for, `InvalidArgument` for a refused `command()`, `Aborted` for an aborted transaction, `Unavailable` for the connection.
 
 ## Pipelines, transactions, watch, scripts
 

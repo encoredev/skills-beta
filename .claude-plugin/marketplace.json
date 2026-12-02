@@ -15,6 +15,7 @@
       "skills": [
         "./skills/api",
         "./skills/bucket",
+        "./skills/clickhouse",
         "./skills/code-review",
         "./skills/config",
         "./skills/create-app",

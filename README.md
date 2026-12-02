@@ -6,7 +6,7 @@ Agent skills for building backend applications with **Encore v2**, currently in 
 
 ## What's different in v2
 
-Encore v2 separates the HTTP layer from the infrastructure. Each service is an ordinary server in the framework you choose (Express, Hono, Fastify, Next.js, FastAPI, Django, Flask, `net/http`, Axum, ...), and Encore's Infra SDK declares what it needs: Postgres, Pub/Sub, object storage, Redis, cron jobs, secrets, config and metrics. Services in one app can be written in different languages and share infrastructure.
+Encore v2 separates the HTTP layer from the infrastructure. Each service is an ordinary server in the framework you choose (Express, Hono, Fastify, Next.js, FastAPI, Django, Flask, `net/http`, Axum, ...), and Encore's Infra SDK declares what it needs: Postgres, ClickHouse, Pub/Sub, object storage, Redis, cron jobs, secrets, config and metrics. Gateways are declared too, and each service says which of its routes they expose. Services in one app can be written in different languages and share infrastructure.
 
 - **Local:** `encore run` starts real local infrastructure (bundled Postgres, a Pub/Sub broker, object storage and Redis emulators). No Docker required.
 - **Deployed:** Encore Cloud provisions the same resources in your AWS or GCP account, or you build Docker images and self-host.
@@ -73,6 +73,7 @@ encore/database/
 | Skill | Description |
 |-------|-------------|
 | `encore-beta-database` | Postgres, migrations, queries, transactions, handles, ORMs |
+| `encore-beta-clickhouse` | ClickHouse for analytics: events, logs and time series |
 | `encore-beta-pubsub` | Topics, subscriptions, ordered topics, retries, dead letters |
 | `encore-beta-bucket` | Object storage, signed URLs, public buckets |
 | `encore-beta-redis` | Redis databases for caching, counters, sessions and leaderboards |
@@ -84,7 +85,7 @@ encore/database/
 
 ## Sources and verification
 
-The skills are written against the v2 beta CLI and SDKs (`2.0.0-beta.7`) and the beta docs for TypeScript and Python. Where the beta docs and the CLI disagree, the skills follow the CLI and SDK source. The Go and Rust references are written from the SDK source, since those languages have no beta docs yet.
+The skills are written against the v2 beta CLI and SDKs (`2.0.0-beta.18`), checked against the SDK source and runtime reference in `encoredev/v2-encore` and the beta.17 CLI. Where the docs and the CLI disagree, the skills follow the CLI and the SDK source.
 
 ## License
 

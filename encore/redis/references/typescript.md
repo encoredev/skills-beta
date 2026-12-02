@@ -7,12 +7,11 @@ Package: `@encore.dev/sdk/storage/redis`. Replaces v1's `CacheCluster` and keysp
 ```typescript
 import { Database } from "@encore.dev/sdk/storage/redis";
 
-export const sessions = new Database("sessions");                                  // a cache: may evict
-export const ledger = new Database("ledger", { persistent: true });               // never evicted
-export const pageCache = new Database("page-cache", { evictionPolicy: "allkeys-lfu" }); // default "allkeys-lru"
+export const sessions = new Database("sessions");                    // a cache: LRU keys may be evicted
+export const ledger = new Database("ledger", { persistent: true }); // never evicted
 ```
 
-Name: kebab-case literal. A persistent database takes no `evictionPolicy` (parse error). Another service's database: `Database.named("sessions")`.
+Name: lowercase literal (`-` and `_` allowed). Options: `persistent`, `tags`. `evictionPolicy` is gone. Another service's database: `Database.named("sessions")`.
 
 ## Commands
 
@@ -31,7 +30,14 @@ await sessions.generic.expire(`session:${id}`, 3600);
 await sessions.generic.del(`session:${id}`);
 ```
 
-Groups: `string`, `hash`, `list`, `set`, `sortedSet`, `stream`, `geo`, `bitmap`, `pubsub`, `generic`.
+Groups: `string`, `hash`, `list`, `set`, `sortedSet`, `stream`, `geo`, `bitmap`, `hyperloglog`, `pubsub`, `generic`.
+
+```typescript
+await sessions.hyperloglog.pfadd("visitors", userId);
+const unique = await sessions.hyperloglog.pfcount("visitors");                     // number
+const job = await sessions.list.blpop("jobs", 5);                                  // waits up to 5 s; null on timeout
+const freq = await sessions.command("OBJECT").arg("FREQ").key("hot").invoke().number(); // any other command
+```
 
 **Call a command in the same expression as its group** (`sessions.string.get(...)`). Storing a group (`const s = sessions.string`) is a parse error.
 
@@ -46,7 +52,7 @@ const user = await sessions.hash.hgetall(`user:${userId}`).textMap();  // Record
 const top = await sessions.sortedSet.zrangeWithscores("leaderboard", 0, 9).scoredMembers();
 ```
 
-Other readers: `bytes()`, `bigint()`, `bool()`, `texts()`, `numbers()`, `optionalTexts()` (for `mget`), `value()`.
+Other readers: `bytes()`, `bigint()`, `bool()`, `texts()`, `numbers()`, `bools()`, `optionalTexts()` (for `mget`), `replies()`, `value()`. A command the server rejects throws `ServerError` (its first word, such as `WRONGTYPE`, says why).
 
 ## Pipelines, transactions, watch, scripts
 
@@ -71,7 +77,7 @@ const release = new Script(`if redis.call("get", KEYS[1]) == ARGV[1] then return
 const ok = await locks.script(release).key(`lock:${job}`).arg(token).invoke().bool();
 ```
 
-Pass every key a script touches with `.key()`: only those get the database's key prefix.
+Pass every key a script touches with `.key()`: only those get the database's key prefix. `Script.readOnly(src)` declares one that runs on a read handle. `sessions.acquire()` gives a dedicated `Connection` (`await using`) for `watch`/`unwatch` by hand.
 
 ## Passing the database to other code
 
@@ -81,7 +87,7 @@ function nameOf(db: ReadOnlyDatabaseRef, user: string) { return db.string.get(`n
 await nameOf(sessions.read(), userId);
 ```
 
-Handles: `read()` (may use a replica), `readPrimary()`, `write()`.
+Handles: `read()` (may use a replica), `readPrimary()`, `write()`. A `ReadOnlyDatabaseRef` has only read commands, and the runtime refuses writes sent through it (raw commands too).
 
 ## Other clients
 

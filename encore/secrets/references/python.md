@@ -1,27 +1,31 @@
 # Secrets in Python
 
-Import: `from encore.secrets import Secret, SharedSecret, GlobalSecret`.
+Import: `from encore.secrets import Secret`.
 
 ```python
-from encore.secrets import GlobalSecret, Secret, SharedSecret
+from encore.secrets import Secret
 
-stripe_key = Secret[str]("StripeKey")               # the declaring service's own
-signing_key = SharedSecret[bytes]("SigningKey")     # one app-wide value; readers are tracked
-sentry_dsn = GlobalSecret[str]("SentryDSN")         # app-wide, every service, untracked
+stripe_key = Secret[str](
+    "StripeKey",                                                  # the declaring service's own
+    description="Issued in the Stripe dashboard under Developers > API keys; roll it there.",
+)
+signing_key = Secret[str]("SigningKey", scope="shared")          # one app-wide value; readers are granted it
+sentry_dsn = Secret[str]("SentryDSN", scope="global")            # app-wide, every service, untracked
 
 headers = {"Authorization": f"Bearer {stripe_key.value}"}
+if not sentry_dsn.value:   # "" when unset locally
+    ...
 ```
 
-A shared secret is declared once in the app. Another service (which can't import the declaring service's modules) binds it by name at module scope; its type argument is how it decodes the value:
+A shared secret is declared once. Another service (which can't import the declaring service's modules) binds it by name at module scope:
 
 ```python
-signing_key = SharedSecret[bytes].named("SigningKey")
+signing_key = Secret[str].named("SigningKey")
 ```
 
-Only shared secrets bind by name. Declaring the same shared or global name twice in the app is a parse error.
-
-- The type argument is **required on the constructor**: `Secret[str]("X")`. `key: Secret[str] = Secret("X")` raises `TypeError` on `.value`.
-- `Secret[str]` decodes UTF-8; `Secret[bytes]` returns raw bytes.
-- Reading `.value` raises `KeyError` when no value is set, locally too (TypeScript returns `""` locally instead).
-- The value is looked up on first read and cached. A running service keeps the value it started with; `encore run` marks it stale when the value changes.
+- The type argument is **required on the constructor**: `Secret[str]("X")`. `key: Secret[str] = Secret("X")` raises `TypeError` on `.value`. `str` is the only value type.
+- `scope`, `description` and `tags` must be literals.
+- Locally (`encore run`, `encore test`), an unset secret reads as `""`. Deployed, reading it raises `KeyError`.
+- The value is resolved once per process; a changed value takes effect when the service restarts.
 - Pass `.value` to other code, not the secret object.
+- v2 beta.7's `SharedSecret`, `GlobalSecret` and `Secret[bytes]` are gone; pass `scope`.

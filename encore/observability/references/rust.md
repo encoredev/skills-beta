@@ -1,26 +1,42 @@
 # Logging, metrics and tracing in Rust
 
-## Logging: `encore::log` + the `log` crate
+Crate: `encore-dev` (imported as `encore`), at the version `encore version` reports. `encore::opentelemetry` re-exports the OTel API version the SDK uses; `encore::log` re-exports the `log` crate.
+
+## Logging: pick one path
+
+**`tracing` (recommended):** install a subscriber with Encore's layer once at startup. It prints events in Encore's format with trace and span IDs, and records `tracing` spans as Encore spans.
 
 ```toml
-log = { version = "0.4", features = ["kv"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+tracing-log = "0.2"   # only to forward `log` records too
 ```
 
 ```rust
-encore::log::init(); // once, at startup: installs Encore's logger as the `log` global
+use tracing_subscriber::prelude::*;
 
-log::info!(order_id = order.id, total = order.total; "order placed");
+tracing::subscriber::set_global_default(
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::INFO)
+        .with(encore::telemetry::tracing::layer()),
+)?;
+tracing_log::LogTracer::init()?; // optional: `log` records go to the same subscriber
 
-if let Err(err) = charge(&order).await {
-    log::error!(error:% = err, order_id = order.id; "charge failed"); // `:%` logs via Display
-    return Err(err);
-}
+tracing::info!(order_id = %order.id, total = order.total, "order placed");
+tracing::error!(order_id = %order.id, %error, "charge failed");
 ```
 
-- Records print in Encore's log format with the current OTel context's trace and span IDs. The logger name is the record's target (the module path by default).
-- App records at `info` and above are kept; `debug!` and `trace!` are dropped.
-- `init()` panics if another global logger is installed. To compose your own, wrap `encore::log::logger()` in your `log::Log`.
-- There is no bridge for the `tracing` crate's events; log through `log`.
+`logs_layer()` and `traces_layer()` are the two halves of `layer()`.
+
+**`log` only:** Encore's direct logger, without spans from `tracing`:
+
+```rust
+encore::log::set_logger(encore::telemetry::log::logger())?;
+encore::log::set_max_level(encore::log::LevelFilter::Info);
+encore::log::info!(order_id = order.id; "order placed");
+```
+
+Use one or the other, not both. Nothing is installed for you: without either, only `println!` output (uncorrelated) is collected.
 
 ## Metrics: `encore::metrics`
 
@@ -33,6 +49,7 @@ static QUEUED_JOBS: UpDownCounter = UpDownCounter::new("queued_jobs");
 static OPEN_CONNECTIONS: Gauge = Gauge::new("open_connections");
 static UPLOAD_SIZE: Histogram =
     Histogram::new("upload_size").unit("By").buckets(&[1024.0, 65536.0, 1048576.0]);
+static REVENUE: Counter<f64> = Counter::new("revenue").shared();   // .shared() / .global(); default is the service's
 
 ORDERS_PLACED.increment();       // synchronous
 QUEUED_JOBS.add(batch.len() as i64);
@@ -46,55 +63,48 @@ REQUESTS.with(&Outcome { method: "GET", status: 200 }).increment();
 ```
 
 - Value types: `Counter<u64|f64>`, `UpDownCounter<i64|f64>`, `Gauge<f64|i64|u64>`, `Histogram<f64>` (first is the default).
-- Groups: `CounterGroup`, `UpDownCounterGroup`, `GaugeGroup`, `HistogramGroup`.
-- Shared and global variants: `SharedCounter`, `GlobalHistogram`, `SharedCounterGroup`, and so on.
-- Bind by name: `static SERVED: CounterGroup<Served> = CounterGroup::named("greetings.served");`
-- Pass to other code with `METRIC.reference()`.
-- Service-owned metrics export as `<service>.<name>`. Under `encore test` metrics record nothing.
+- Groups: `CounterGroup`, `UpDownCounterGroup`, `GaugeGroup`, `HistogramGroup`. Scope and options chain in any order, written directly in the `static`.
+- Bind a shared or global metric declared elsewhere by name: `static SERVED: CounterGroup<Served> = CounterGroup::named("greetings.served");`
+- Pass to other code with `METRIC.reference()`. Service-owned metrics export as `<service>.<name>`.
+- OTel instruments: `encore::metrics::meter_provider()`; pass it to instrumentation libraries (no global is installed).
 
-OpenTelemetry instruments: install Encore's meter provider as the global, then use the OTel API (re-exported as `encore::opentelemetry`, version 0.29):
+## Tracing
 
-```rust
-encore::opentelemetry::global::set_meter_provider(encore::metrics::meter_provider());
-let views = encore::opentelemetry::global::meter("api").u64_counter("page_views").build();
-views.add(1, &[encore::opentelemetry::KeyValue::new("page", "home")]);
-```
-
-## Tracing: Encore's OpenTelemetry providers
-
-Encore records its own spans through its providers and leaves the OTel globals to you. Database, Redis, bucket and Pub/Sub calls parent on `Context::current()`, so run each request under a span that continues the gateway's `traceparent`:
+Run each request under a server span: `encore::telemetry::http::start_span(&request)` continues the gateway's `traceparent` and reads Request Context. Database, Redis, bucket and Pub/Sub calls parent on the current context.
 
 ```rust
 use axum::{extract::Request, middleware::Next, response::Response};
-use encore::opentelemetry::trace::{FutureExt, SpanKind, TraceContextExt, Tracer};
-use encore::opentelemetry::Context;
+use encore::opentelemetry::trace::{FutureExt, TraceContextExt};
 
 async fn trace_request(req: Request, next: Next) -> Response {
-    let headers = req.headers();
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let parent = match header("traceparent")
-        .and_then(|tp| encore::telemetry::parse_traceparent(tp, header("tracestate")))
-    {
-        Some(remote) => Context::new().with_remote_span_context(remote),
-        None => Context::new(),
-    };
-    let tracer = encore::telemetry::tracer("api");
-    let span = tracer
-        .span_builder(format!("{} {}", req.method(), req.uri().path()))
-        .with_kind(SpanKind::Server)
-        .start_with_context(&tracer, &parent);
-    next.run(req).with_context(parent.with_span(span)).await
+    let cx = encore::telemetry::http::start_span(&req);
+    let response = next.run(req).with_context(cx.clone()).await;
+    cx.span().end();
+    response
 }
 
 let app = Router::new().route(/* ... */).layer(axum::middleware::from_fn(trace_request));
 ```
 
-Own spans (ended on drop):
+The span is named after the deployed route when one resolves, else by method alone; set its status yourself on a 5xx if you want it marked failed.
+
+Own spans, either way:
 
 ```rust
+// tracing crate, with Encore's layer installed: entered spans are Encore spans
+let price = price_order(&order)
+    .instrument(tracing::info_span!("price_order", order.id = %order.id))
+    .await?;
+
+// OTel API: a tracer recording into Encore's pipeline
+use encore::opentelemetry::trace::{FutureExt, TraceContextExt, Tracer};
 let tracer = encore::telemetry::tracer("orders");
-let span = tracer.start("price order");
-let price = price_order(&order).with_context(Context::current_with_span(span)).await?;
+let span = tracer.start("price_order");
+let price = price_order(&order)
+    .with_context(encore::opentelemetry::Context::current_with_span(span))
+    .await?;
 ```
 
-For libraries that use the globals: `encore::opentelemetry::global::set_tracer_provider(encore::telemetry::tracer_provider())`. The `tracing` crate's spans reach Encore through `tracing-opentelemetry` with `encore::telemetry::tracer(..)`, but it needs a `PreSampledTracer` wrapper; see `tests/rs/axum-hello-world/src/otel.rs` in the v2-encore repo.
+Use `tracing::Instrument` for futures; never hold an `enter()` guard across an `.await`. Calls to other services through `encore::services` clients (`static ORDERS: encore::services::Client = encore::services::client("orders");`) carry the trace and Request Context.
+
+For libraries that use OTel globals: `encore::opentelemetry::global::set_tracer_provider(encore::telemetry::tracer_provider())`. Encore installs none itself.

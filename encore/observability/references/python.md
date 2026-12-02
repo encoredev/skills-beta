@@ -1,30 +1,33 @@
 # Logging, metrics and tracing in Python
 
-## Logging: standard `logging` + `encore.logs.ConsoleHandler`
+## Logging: `from encore import logs`
 
 ```python
-# main.py
-import logging
-from encore.logs import ConsoleHandler
+from encore import logs
 
-logging.basicConfig(level=logging.INFO, handlers=[ConsoleHandler()])
-```
-
-```python
-log = logging.getLogger(__name__)
-
-log.info("order created", extra={"order_id": order.id, "total": 14900})
+logs.info("Order placed", order_id=order.id, total=14900)   # keyword arguments are fields
 
 try:
     await charge_customer(customer_id, amount)
 except PaymentError:
-    log.exception("payment authorization failed", extra={"customer_id": customer_id})
+    logs.exception("Payment authorization failed", customer_id=customer_id)  # ERROR + the active exception
     raise
 ```
 
-- `extra` keys can't clash with `LogRecord` attributes (`name`, `message`, `args`, ...).
-- `ConsoleHandler` ignores formatters; it writes Encore's JSON line format with trace and span IDs.
-- `print()` output is collected as plain text.
+Helpers: `debug`, `info`, `warning`, `error`, `critical`, `exception`. They write through the `encore.logs` logger, at `INFO` by default, in Encore's JSON line format with trace and span IDs. Field names that collide with reserved ones (`message`, `level`, `trace_id`, ...) are prefixed with `raw.`.
+
+Standard `logging` calls become structured when you attach Encore's handler (Encore never touches root handlers itself):
+
+```python
+import logging
+from encore.logs import StructuredLogHandler
+
+logging.basicConfig(level=logging.INFO, handlers=[StructuredLogHandler()])
+log = logging.getLogger(__name__)
+log.info("order created", extra={"order_id": order.id})
+```
+
+`print()` output is collected as plain text.
 
 ## Metrics: `from encore import metrics`
 
@@ -33,6 +36,7 @@ orders_placed = metrics.Counter("orders_placed", description="Orders placed.")
 queued = metrics.UpDownCounter("jobs_queued", unit="{job}")
 oven = metrics.Gauge("oven_temperature", unit="Cel")
 latency = metrics.Histogram("order_latency", unit="s", buckets=[0.1, 1, 10])   # literal list
+requests = metrics.Counter("requests", scope="shared", unit="{request}")       # "service" (default), "shared", "global"
 
 orders_placed.increment()   # add() ignores negative amounts on a Counter
 queued.add(12)
@@ -51,44 +55,39 @@ requests_handled = metrics.CounterGroup[Outcome]("requests_handled")
 requests_handled.with_labels({"method": "GET", "status": 200}).increment()
 ```
 
-Label values: `str`, `int`, `bool`. Shared/global: `metrics.SharedCounter(...)`, `metrics.GlobalHistogram(...)`; declare once and import the declaration. Bind a shared or global metric declared in another language by name: `metrics.Counter.named("cache.hits")`, `metrics.CounterGroup[Outcome].named(...)` (no options; it takes the declaration's). Pass to other code with `metric.ref()`. Under `encore test`, metrics are recorded but not exported.
+Label values: `str`, `int`, `bool`. Bind a shared or global metric declared elsewhere (any language) by name: `metrics.Counter.named("cache.hits")`, `metrics.CounterGroup[Outcome].named(...)`; it takes the declaration's options. Pass to other code with `metric.ref()`. OTel instruments: `metrics.meter_provider().get_meter("payments")`.
 
-## Tracing
+## Tracing: `from encore import tracing`
 
-**With `encore.run(app)`** you get a server span per request, named after the matched route, and Encore's tracer provider installed as the OpenTelemetry global (unless you set one). Nothing to set up for request tracing. `encore.run` turns FastAPI's own spans off for its requests; `encore.run(app, server_spans=False)` leaves them to FastAPI instead.
-
-**With your own server**, add Encore's middleware, which records the same server span and installs the tracer provider:
+**With `encore.run(app)`** each request gets a server span, named after the deployed route, continuing the caller's trace and Request Context. It turns FastAPI's own spans off for its requests; `encore.run(app, server_spans=False)` leaves them to FastAPI, and `tracing=False` records none. **With your own server**, add Encore's middleware:
 
 ```python
 from encore.server import asgi, wsgi
 
 app.add_middleware(asgi.Middleware)   # FastAPI, Starlette
-app = wsgi.Middleware(app)            # Flask, Django's WSGI app (spans aren't named after routes)
+app = wsgi.Middleware(app)            # Flask, Django's WSGI app
 ```
-
-For instrumentation packages (`opentelemetry-instrumentation-httpx`, `-fastapi`, ...) and their metrics, install Encore's providers as the globals:
-
-```python
-# main.py: import encore (directly or via these) before instrumentation packages
-from opentelemetry import metrics as otel_metrics, trace
-from encore.metrics import meter_provider
-from encore.tracing import tracer_provider
-
-trace.set_tracer_provider(tracer_provider())
-otel_metrics.set_meter_provider(meter_provider())
-```
-
-Encore's middleware works beside `FastAPIInstrumentor`. Importing `encore` sets `OTEL_SEMCONV_STABILITY_OPT_IN=http`, which instrumentation packages read at import, so import `encore` first.
 
 Own spans:
 
 ```python
-tracer = trace.get_tracer(__name__)
-
-async def get_user(user_id: int):
-    with tracer.start_as_current_span("load user") as span:
-        span.set_attribute("user.id", user_id)
-        return await db.query("SELECT * FROM users WHERE id = $1", user_id).one()
+with tracing.span("load_user", attributes={"user.id": user_id}) as span:
+    user = await load_user(user_id)
+    span.set_attribute("user.plan", user.plan)
 ```
 
-`start_as_current_span` also works as a decorator on `async` functions.
+The span is current inside the block (plain `with`, also in async code); an uncaught exception is recorded and marks it failed. Calls to other services through `encore.services.httpx` (or the `requests`, `aiohttp`, `niquests` modules) carry the trace and Request Context.
+
+## Third-party OpenTelemetry instrumentation
+
+Neither `encore.run` nor the middleware installs OTel globals. Pass Encore's provider to the instrumentor:
+
+```python
+from encore.tracing import tracer_provider
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+HTTPXClientInstrumentor().instrument(tracer_provider=tracer_provider())
+tracer = tracer_provider().get_tracer(__name__)   # standard OTel tracer, nests with tracing.span
+```
+
+Or, if the app owns global OTel setup, install it once before instrumenting: `trace.set_tracer_provider(tracer_provider())`. FastAPI's own telemetry takes `FastAPI(telemetry={"tracer_provider": tracer_provider()})` (with `server_spans=False`). Importing `encore` sets `OTEL_SEMCONV_STABILITY_OPT_IN=http`, which instrumentation packages read at import, so import `encore` first.

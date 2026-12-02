@@ -1,83 +1,149 @@
 # Testing in TypeScript
 
-`encore test` runs each service's `test` strategy. The default runs the `test` script in `package.json` through the package manager detected from the lockfile. Any runner works: Vitest, Jest, `node --test`, `bun test`.
+`encore test` runs each service's `test` script from `package.json` through the package manager detected from the lockfile. Add Encore's runner adapter to the runner's config: one line, which gives each test its own infrastructure.
+
+| Runner | Configuration |
+|---|---|
+| Vitest | `test.setupFiles: ["@encore.dev/sdk/testing/vitest"]` in `vitest.config.ts` |
+| Jest | `setupFilesAfterEnv: ["@encore.dev/sdk/testing/jest"]` |
+| Bun | `[test] preload = ["@encore.dev/sdk/testing/bun"]` in `bunfig.toml` |
+| `node:test` | `import "@encore.dev/sdk/testing/node";` at the top of each test file |
+
+```typescript
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    setupFiles: ["@encore.dev/sdk/testing/vitest"],
+    testTimeout: 30_000, // the first test in each worker waits for provisioning
+  },
+});
+```
 
 ```json
 { "scripts": { "test": "vitest run" } }
 ```
 
-```bash
-encore test                                   # every service
-encore test --services users                  # one service
-encore test -- vitest run users.test.ts       # a command of your own
-```
+Then `encore test` and `npx vitest` both work (a direct run needs a v2 `encore` on `PATH`, see the skill). With several TS services sharing one `package.json`, run the suite once with your own command (`encore test -- vitest run`) rather than once per service. Vitest's default pool is fine; the old `pool: "threads"` advice no longer applies now that databases are per test.
 
-To run something else by default, set it in `encore.service.json`: `"test": { "type": "script", "script": "test:integration" }` or `{ "type": "custom", "cmd": [...] }`. With several TS services sharing one `package.json`, run the suite once with your own command (`encore test -- vitest run`) rather than once per service.
-
-A service whose `package.json` has no such script is skipped. `encore test --report-dir`/`--coverage` collect nothing from TS services yet: have the runner write its own JUnit and lcov.
-
-## Vitest: one process per run
-
-Each test **process** gets its own copy of every database it touches, dropped when the process exits. Vitest's default `forks` pool starts a process per test file, so a suite of 40 files and 4 databases creates and drops about 160 databases a run. Every `DROP DATABASE` forces a checkpoint; the test Postgres backs up for minutes and tests time out. Run all files in one process with the `threads` pool, which still isolates each file's modules:
+## Tests
 
 ```typescript
-// vitest.config.ts
-export default defineConfig({ test: { pool: "threads" } });
-```
+// notes/src/notes.test.ts
+import { expect, it } from "vitest";
+import { deliver, published, setSecret } from "@encore.dev/sdk/testing";
+import { db, noteCreated, auditSub, apiKey } from "./resources.ts";
+import { createNote } from "./app.ts";
 
-In one real suite this took a run from 4 to 20 minutes with dozens of timeouts to 60 seconds, all passing. `CREATE DATABASE` or `DROP DATABASE` processes that linger after a run (`ps aux | grep DATABASE`) are this backlog.
+it("starts from an empty, migrated database", async () => {
+  await createNote("a");
+  const row = await db.queryRow<{ n: string }>`SELECT count(*) AS n FROM notes`;
+  expect(Number(row!.n)).toBe(1); // true in every test: each has its own copy
+});
 
-## Database tests
+it("publishes, then delivers to the subscription", async () => {
+  const id = await createNote("b");
+  expect(published(noteCreated).map((m) => m.data.id)).toEqual([id]);
+  expect(await deliver(auditSub)).toBe(1); // runs the handler; resolves to how many it handled
+});
 
-```typescript
-// users/users.test.ts
-import { describe, expect, it } from "vitest";
-import { db } from "./db";
-
-describe("users", () => {
-  it("inserts and reads back a user", async () => {
-    await db.exec`INSERT INTO users (name) VALUES (${"Ada"})`;
-    const row = await db.queryRow`SELECT name FROM users WHERE name = ${"Ada"}`;
-    expect(row?.name).toBe("Ada");
-  });
+it("overrides a secret for this test only", () => {
+  setSecret(apiKey, "test-value");   // setConfig(config, value) likewise, checked against its type
+  expect(apiKey()).toBe("test-value");
 });
 ```
 
-The database is shared by every test file in the run. If files run in parallel against the same tables, use unique values per test, clean up, or run files serially.
+Keep resource declarations in modules that don't start the server, and export subscriptions so tests can pass them to `deliver`.
 
-## HTTP route tests
-
-Export the framework app from a module that doesn't call `listen`, and test it with `supertest` or the framework's helpers (`app.request()` in Hono, `app.inject()` in Fastify):
+Concurrent tests: the adapter's hooks can't tell them apart, so wrap each in `scoped()` (which also works with no adapter):
 
 ```typescript
-// app.ts exports `app`; index.ts imports it and listens
-import request from "supertest";
-import { app } from "./app";
+import { scoped } from "@encore.dev/sdk/testing";
+test.concurrent("one", scoped(async () => { /* ... */ }));
+```
 
-it("404s for a missing user", async () => {
-  await request(app).get("/users/999999").expect(404);
+## Fixtures
+
+```typescript
+import { fixture, useFixture } from "@encore.dev/sdk/testing";
+
+const seeded = fixture("users.seeded", async () => {
+  await db.exec`INSERT INTO users (name) VALUES ('ada'), ('grace')`;
 });
+const invoiced = fixture("users.invoiced", async () => { /* ... */ }, { extends: seeded });
+
+useFixture(seeded); // every following test in this file or describe block; useFixture(null) resets
+```
+
+A test can instead call `await seeded.load()` before its first resource use, and `scoped(fn, { fixture })` picks one for a scoped test.
+
+## HTTP routes
+
+Export the request handler or framework app from a module that doesn't listen, and call it in-process (`app.request()` in Hono, `app.inject()` in Fastify, `supertest` for Express, or the handler itself for a fetch-style one):
+
+```typescript
+const res = await handle(new Request("http://x/notes", { method: "POST", body: JSON.stringify({ body: "d" }) }));
+expect(res.status).toBe(201);
 ```
 
 ## Other services
 
-`serviceUrl("orders")` returns a URL, but requests get `501 Not Implemented`. Mock them, for example with a `fetcher` for a generated client:
+`client("orders").fetch(...)` answers `501` in service tests. Wrap calls to other services in a module of your own and mock it (`vi.mock("./orders-client.ts", ...)`), or test the flow as a system test.
+
+## System tests
 
 ```typescript
-const orders = new Client(serviceUrl("orders").href, {
-  fetcher: (async () => new Response(JSON.stringify({ id: "1" }), { status: 200 })) as typeof fetch,
+// systest/flow.test.ts (systest/ has encore.systest.json, package.json and the same vitest.config.ts)
+import { expect, test } from "vitest";
+import { client } from "@encore.dev/sdk/services";
+import { Database } from "@encore.dev/sdk/storage/postgres";
+import { system } from "@encore.dev/sdk/testing";
+
+const notes = client("notes");
+const db = Database.named("notes");
+
+test("creating a note writes an audit row", async () => {
+  const res = await notes.fetch("/notes", { method: "POST", body: JSON.stringify({ body: "hi" }) });
+  const { id } = (await res.json()) as { id: number };
+  await system.settled();                                     // the subscription has run
+  const row = await db.queryRow`SELECT count(*) AS n FROM audit WHERE note_id = ${id}`;
+  expect(Number(row!.n)).toBe(1);
+  console.log((await system.telemetry()).shape());            // which services the flow touched
+});
+
+test("through the gateway", async () => {
+  const res = await fetch(`${system.url("api")}/notes`, { headers: system.headers() });
+  expect(res.status).toBe(200);
 });
 ```
 
-**Calling another service's endpoints in-process.** The test process can reach every service's database, so a call helper can invoke the target's endpoint function directly under test instead of over HTTP (check `appMeta().environment.type === "test"`). Register the endpoints lazily, on the first call (`() => import("../orders/orders")`): modules a setup file imports eagerly are loaded before a test file's `vi.mock()` applies, so the mocks silently don't take effect. JSON round-trip the result so tests see what HTTP would deliver (`Date` fields as strings).
+Browsers: `@encore.dev/sdk/testing/playwright` (`connect(chromium)` with `playwright-core`, or `extend(base)` for Playwright Test with `test.use({ frontend: "web" })`) and `@encore.dev/sdk/testing/puppeteer`. No separate browser download is needed.
 
-## Pub/Sub
+## Reports and coverage
 
-Export the handler function and call it with a message you build:
+`encore test --report-dir` sets `ENCORE_TEST_REPORT_DIR` (and `ENCORE_TEST_COVERAGE=1` with `--coverage`); Vitest must write there. Install `@vitest/coverage-v8` at Vitest's version:
 
 ```typescript
-export async function handleOrderPlaced(message: Message<OrderPlaced>) { /* ... */ }
-new Subscription(orderPlaced, "send-confirmation", { handler: handleOrderPlaced });
+import path from "node:path";
+const reportDir = process.env.ENCORE_TEST_REPORT_DIR;
+
+export default defineConfig({
+  test: {
+    setupFiles: ["@encore.dev/sdk/testing/vitest"],
+    ...(reportDir && {
+      reporters: ["default", "junit"],
+      outputFile: { junit: path.join(reportDir, "junit.xml") },
+      coverage: {
+        enabled: process.env.ENCORE_TEST_COVERAGE === "1",
+        provider: "v8",
+        reporter: ["lcovonly"],
+        reportsDirectory: path.join(reportDir, "coverage"),
+        reportOnFailure: true,
+      },
+    }),
+  },
+});
 ```
 
-Topics are real under `encore test`, so publishing works as in `encore run`.
+Without this, `manifest.json` records "vitest did not write a JUnit report to $ENCORE_TEST_REPORT_DIR".
